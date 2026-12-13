@@ -357,7 +357,7 @@
             font-family: inherit; font-size: 12.5px; line-height: 1.55;
             padding: 8px 10px; border-radius: 8px;
             border: 1px solid var(--border); background: var(--surface-2);
-            color: var(--text-1); -webkit-appearance: none;
+            color: var(--text); -webkit-appearance: none;
         }
         .nt-edit textarea:focus { outline: none; border-color: var(--primary); }
         .nt-edit textarea::placeholder { color: var(--text-3); }
@@ -824,6 +824,34 @@
             cursor: crosshair;
         }
         .tk-stage:fullscreen { border-radius: 0; display: grid; place-items: center; }
+        .tk-stage:-webkit-full-screen { border-radius: 0; display: grid; place-items: center; }
+        /* 原生全屏下按内容自适应缩放（不用 object-fit，保证 img 的
+           getBoundingClientRect == 实际绘制区，坐标映射依赖它） */
+        .tk-stage:fullscreen img, .tk-stage:-webkit-full-screen img {
+            width: auto; height: auto; max-width: 100%; max-height: 100%;
+        }
+        /* CSS 伪全屏兜底（iPhone Safari 不支持任意元素原生全屏） */
+        body.tk-fs-css { overflow: hidden; }
+        body.tk-fs-css .tk-stage {
+            position: fixed; inset: 0; z-index: 99999;
+            width: 100vw; height: 100vh;
+            border-radius: 0; border: none; background: #000;
+            display: grid; place-items: center;
+        }
+        body.tk-fs-css .tk-stage img {
+            width: auto; height: auto;
+            max-width: 100vw; max-height: 100vh;
+            object-fit: contain;
+        }
+        .tk-fs-exit {
+            display: none;
+            position: absolute; top: 10px; right: 10px; z-index: 100000;
+            padding: 6px 14px; border: none; border-radius: 999px;
+            background: rgba(0,0,0,.55); color: #fff; font-size: 13px;
+            cursor: pointer;
+        }
+        body.tk-fs-css .tk-fs-exit { display: block; }
+        .tk-stage:fullscreen .tk-fs-exit, .tk-stage:-webkit-full-screen .tk-fs-exit { display: block; }
         .tk-stage img {
             display: block; width: 100%; height: auto;
             pointer-events: none;
@@ -872,7 +900,7 @@
             font-size: 12.5px;
             font-weight: 550;
             font-family: inherit;
-            color: var(--text-1);
+            color: var(--text);
             background: var(--bg-soft, #f1f3f7);
             border: 1px solid var(--border-strong);
             border-radius: 8px;
@@ -983,7 +1011,7 @@
         @media (max-width: 380px) { .stat-grid { grid-template-columns: 1fr; } }
 
         .bridge-error {
-            position: fixed; left: 50%; transform: translateX(-50%); top: 12px; z-index: 9999;
+            position: fixed; left: 0; right: 0; margin: 0 auto; top: 12px; z-index: 9999;
             min-width: 280px; max-width: 92vw; text-align: center; box-shadow: var(--shadow-lg);
         }
         details summary { cursor: pointer; font-size: 12.5px; color: var(--text-2); }
@@ -1245,7 +1273,7 @@
                             <button class="btn btn-ghost btn-sm" id="tkProbeBtn">自动检测最佳画质</button>
                             <span class="loading-text" id="tkProbeInfo"></span>
                         </div>
-                        <div class="hint">检测方式：向服务端连续请求已知大小的数据，测出实际吞吐后取 80% 作为预算，自动填入上面两项。</div>
+                        <div class="hint">检测方式：持续 15 秒向服务端连续请求已知大小的数据，测出可持续吞吐（平均值，比抽样峰值更真实）后取 80% 作为预算，自动填入上面两项。</div>
                     </div>
 
                     <div class="card">
@@ -1451,6 +1479,11 @@
                         <div class="switch-row">
                             <input type="checkbox" id="run_python_sandbox_enabled" />
                             <label class="switch-text" for="run_python_sandbox_enabled"><span class="t">启用增强沙箱</span><span class="d">禁止 import subprocess、os、sys、ctypes 等危险模块</span></label>
+                        </div>
+                        <div class="divider"></div>
+                        <div class="switch-row" id="pyUnlimitedRow" style="background:rgba(192,57,43,.07);border:1px solid rgba(192,57,43,.35);border-radius:var(--radius-sm);padding:10px 12px;margin-top:4px;">
+                            <input type="checkbox" id="py_sandbox_unlimited" />
+                            <label class="switch-text" for="py_sandbox_unlimited"><span class="t" style="color:#c0392b">♾️ Py 无限沙箱（危险）</span><span class="d">关闭 run_python_code 的全部限制：允许 import os/subprocess、原生联网、无 CPU/内存上限、继承宿主环境变量。AI 代码将拥有整台服务器（容器 root）权限，群成员可能借 AI 间接触发。<b style="color:#c0392b">单次最长开启 30 分钟，到期自动关闭。</b>默认关闭，建议用完即关。</span></label>
                         </div>
                         <div class="field">
                             <label>NapCat 容器名称</label>
@@ -1683,6 +1716,7 @@
                             <div class="tk-overlay" id="tkOverlay">
                                 <div class="tk-overlay-txt" id="tkOverlayTxt">正在连接画面…</div>
                             </div>
+                            <button class="tk-fs-exit" id="tkFsExit">✕ 退出全屏</button>
                         </div>
 
                         <!-- 键盘：电脑端自动捕获物理按键，手机端用下方虚拟键盘 -->
@@ -2409,10 +2443,7 @@ if (!window.AstrBotPluginPage) {
   const CHANNEL = "astrbot-plugin-page";
   const SELF_ORIGIN = window.location.origin;
   const pendingRequests = new Map();
-  const sseHandlers = new Map();
-  const contextHandlers = new Set();
   let requestCounter = 0;
-  let subscriptionCounter = 0;
   let context = null;
   let parentOrigin = null;
   let resolveReady;
@@ -2443,6 +2474,13 @@ if (!window.AstrBotPluginPage) {
       var requestId = "plugin_req_" + requestCounter;
       pendingRequests.set(requestId, { resolve: resolve, reject: reject });
       send("request", { requestId: requestId, action: action, ...(payload || {}) });
+      // 30 秒超时：宿主无响应时 reject 并清理，避免 pendingRequests 泄漏
+      setTimeout(function() {
+        if (pendingRequests.has(requestId)) {
+          pendingRequests.delete(requestId);
+          reject(new Error("Plugin bridge request timeout."));
+        }
+      }, 30000);
     });
   }
 
@@ -2658,6 +2696,7 @@ if (!window.AstrBotPluginPage) {
                 ssrf_custom_blocked_ranges: val('ssrf_custom_blocked_ranges').split('\n').filter(p => p.trim()),
                 resolve_image_restricted: checked('resolve_image_restricted'),
                 run_python_sandbox_enabled: checked('run_python_sandbox_enabled'),
+                py_sandbox_unlimited: checked('py_sandbox_unlimited'),
                 docker_container_name: val('docker_container_name') || 'napcat',
                 // 浏览器引擎
                 browser_type: val('browser_type'),
@@ -2687,6 +2726,8 @@ if (!window.AstrBotPluginPage) {
             };
         }
 
+        let pyUnlimitedPrev = false; // 跟踪保存前的无限沙箱状态，用于开启时二次确认
+
         async function loadConfig() {
             try {
                 configLoading.textContent = '加载中...';
@@ -2715,6 +2756,7 @@ if (!window.AstrBotPluginPage) {
                     if (el.type === 'range') el.dispatchEvent(new Event('input'));
                 });
                 configLoading.textContent = '';
+                pyUnlimitedPrev = checked('py_sandbox_unlimited');
             } catch (e) {
                 configLoading.textContent = '';
                 showBridgeError('配置加载失败: ' + e.message);
@@ -2726,7 +2768,19 @@ if (!window.AstrBotPluginPage) {
             configLoading.textContent = '保存中...';
             saveConfigBtn.disabled = true;
             try {
-                const res = await bridge.apiPost('save_config', { config: getFormValues() });
+                const fv = getFormValues();
+                // 高危开关：从关到开需要二次确认
+                if (fv.py_sandbox_unlimited && !pyUnlimitedPrev) {
+                    const ok = await askConfirm(
+                        '确定开启「Py 无限沙箱」？开启后 AI 生成的代码将拥有整台服务器（容器 root）权限：可读写任意文件、联网、继承环境变量，群成员可能借 AI 间接触发。单次最长开启 30 分钟，到期自动关闭。建议仅调试时临时开启，用完即关。',
+                        { title: '高风险操作确认' });
+                    if (!ok) {
+                        const el = document.getElementById('py_sandbox_unlimited');
+                        if (el) el.checked = false;
+                        fv.py_sandbox_unlimited = false;
+                    }
+                }
+                const res = await bridge.apiPost('save_config', { config: fv });
                 if (res.success) {
                     showConfigStatus('配置已保存', 'success');
                     await loadConfig();
@@ -2792,9 +2846,31 @@ if (!window.AstrBotPluginPage) {
 
         async function downloadFile(filename) {
             try {
-                const res = await bridge.apiGet('workspace_file_content', { filename: filename });
+                const res = await bridge.apiGet('workspace_file_content',
+                                                { filename: filename, download: '1' });
                 if (!res.success) throw new Error(res.error || '读取失败');
-                const blob = new Blob([res.content], { type: 'text/plain' });
+                let blob;
+                if (res.b64) {
+                    // 二进制安全：base64 → 原始字节 → Blob，
+                    // 图片/压缩包/PDF 等任何类型都不会再损坏
+                    const bin = atob(res.b64);
+                    const bytes = new Uint8Array(bin.length);
+                    if (bin.length > 2 * 1024 * 1024) {
+                        // 大文件分块解码并让出主线程，避免长时间阻塞 UI
+                        const CHUNK = 1024 * 1024;
+                        for (let i = 0; i < bin.length; i += CHUNK) {
+                            const end = Math.min(i + CHUNK, bin.length);
+                            for (let j = i; j < end; j++) bytes[j] = bin.charCodeAt(j);
+                            if (end < bin.length) await new Promise(r => setTimeout(r));
+                        }
+                    } else {
+                        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                    }
+                    blob = new Blob([bytes], { type: 'application/octet-stream' });
+                } else {
+                    // 兼容旧响应（纯文本）
+                    blob = new Blob([res.content], { type: 'text/plain' });
+                }
                 const url = URL.createObjectURL(blob);
                 const a = document.createElement('a');
                 a.href = url; a.download = filename; a.click();
@@ -2821,6 +2897,11 @@ if (!window.AstrBotPluginPage) {
         document.getElementById('fileInput').addEventListener('change', async (ev) => {
             const file = ev.target.files && ev.target.files[0];
             if (!file) return;
+            if (file.size > 20 * 1024 * 1024) {
+                showWsStatus('文件过大（>20MB），已取消上传', 'error');
+                ev.target.value = '';
+                return;
+            }
             try {
                 wsLoading.textContent = '上传中...';
                 const base64 = await new Promise((resolve, reject) => {
@@ -4081,6 +4162,8 @@ if (!window.AstrBotPluginPage) {
         const tkKeyInput = document.getElementById('tkKeyInput');
 
         let tkSubId = null;          // SSE 订阅 id
+        let tkSubGen = 0;            // SSE 订阅代次：退出/重订时递增，使在途订阅落定回调失效
+        let lastSubAttempt = 0;      // 最近一次订阅尝试时刻（失败重试节流用）
         let tkActiveFlag = false;    // 是否正处于接管中
         let tkPollTimer = null;      // 状态轮询定时器
         let tkState = null;          // 最近一次服务端状态
@@ -4252,20 +4335,27 @@ if (!window.AstrBotPluginPage) {
         }
 
         // ---- 状态查询 ----
+        let tkStatusSeq = 0;
         async function loadTakeoverStatus() {
+            const seq = ++tkStatusSeq;   // 并发保护：仅采纳最新一次查询的结果
             try {
                 const res = await bridge.apiGet('takeover_status');
+                if (seq !== tkStatusSeq) return;
                 if (!res.success) throw new Error(res.error || '查询失败');
                 tkState = res;
 
                 if (!res.browser_enabled) {
+                    if (tkActiveFlag || tkPreviewMode) exitTakeover();
                     setTkView('disabled');
                     return;
                 }
                 if (res.active && res.session && !res.session.ended) {
                     enterTakeover(res);
+                } else if (res.browser_running) {
+                    // 浏览器在跑但没有接管会话 → 常驻预览（只读画面）
+                    enterPreview();
                 } else {
-                    if (tkActiveFlag) exitTakeover();
+                    if (tkActiveFlag || tkPreviewMode) exitTakeover();
                     setTkView('idle');
                     renderIdleState(res);
                 }
@@ -4417,18 +4507,33 @@ if (!window.AstrBotPluginPage) {
         }
 
         // ---- 进入接管：订阅画面 ----
+        // ---- 常驻预览：浏览器运行中、无接管会话时也能看画面（只读） ----
+        let tkPreviewMode = false;
+        function enterPreview() {
+            tkActiveFlag = false;    // 预览只读：从接管切到预览必须退出可操作态
+            tkPreviewMode = true;
+            setTkView('active');
+            tkReason.textContent =
+                '👁 预览模式（只读）：画面跟随当前标签页。AI 请求接管后此处变为可操作';
+            updateTimer(null);
+            tkTimer.textContent = '预览中';
+            tkTimer.className = 'tk-timer';
+            tkMeta.textContent = '只读画面 · 操作需等待 AI 请求接管';
+            if (!tkSubId && Date.now() - lastSubAttempt > 5000) {
+                subscribeFrames();
+            }
+        }
+
         function enterTakeover(res) {
-            const switched = !tkActiveFlag;
+            tkPreviewMode = false;
             tkActiveFlag = true;
             setTkView('active');
             tkReason.textContent = res.reason ? ('AI 请求接管：' + res.reason) : 'AI 已请求用户接管';
             updateTimer(res.session);
 
-            if (switched && !tkSubId) {
-                // 只在**首次进入**时显示连接遮罩。
-                // 早期版本每次轮询都调 showOverlay，导致画面每 2 秒被深色遮罩盖一次，
-                // 表现为「一闪一闪」；且遮罩会吞掉触摸事件造成点击失效。
-                showOverlay('正在连接画面…');
+            if (!tkSubId && Date.now() - lastSubAttempt > 5000) {
+                // 连接遮罩只在订阅期间出现，首帧到达（hideOverlay）即撤掉；
+                // 订阅失败由 lastSubAttempt 节流，每 5 秒最多重试一次。
                 subscribeFrames();
             }
         }
@@ -4442,7 +4547,11 @@ if (!window.AstrBotPluginPage) {
         // ---- 退出接管 ----
         function exitTakeover() {
             tkActiveFlag = false;
+            tkPreviewMode = false;
+            tkSubGen++;              // 在途订阅落定后按代次识别并立即退订
             unsubscribeFrames();
+            tkSendQueue.length = 0;  // 丢弃旧会话积压的待发操作
+            if (tkMtr.timer) { clearInterval(tkMtr.timer); tkMtr.timer = null; }
             tkCursor.classList.remove('on');
             setTkView('idle');
             resetMetrics();
@@ -4648,15 +4757,26 @@ if (!window.AstrBotPluginPage) {
 
         // ---- SSE 画面订阅 ----
         function subscribeFrames() {
+            lastSubAttempt = Date.now();
             if (!bridge.subscribeSSE) {
-                showOverlay('当前 AstrBot 版本不支持画面流，请升级 AstrBot');
+                showOverlay('当前运行环境不支持画面流');
                 return;
             }
             resetMetrics();
             startMetrics();
+            const gen = ++tkSubGen;  // 本次订阅的代次
+            showOverlay('正在连接画面…');
             bridge.subscribeSSE('takeover_stream', {
                 onOpen: () => { hideOverlay(); },
-                onError: () => { showOverlay('画面连接中断，正在重试…'); },
+                onError: () => {
+                    if (gen !== tkSubGen) return;   // 旧订阅的残留回调，忽略
+                    showOverlay('画面连接中断，正在重试…');
+                    if (tkSubId && bridge.unsubscribeSSE) {
+                        try { bridge.unsubscribeSSE(tkSubId); } catch (e) { /* 忽略 */ }
+                    }
+                    tkSubId = null;
+                    lastSubAttempt = Date.now();
+                },
                 onMessage: (msg) => {
                     const evType = msg.eventType || 'message';
                     if (evType === 'frame') {
@@ -4670,6 +4790,19 @@ if (!window.AstrBotPluginPage) {
                     } else if (evType === 'state') {
                         const st = msg.parsed;
                         if (st && typeof st === 'object') {
+                            if (st.preview) {
+                                // 预览心跳：复用指标时钟，但不显示接管倒计时
+                                if (st.ended) {
+                                    exitTakeover();
+                                    loadTakeoverStatus();
+                                    return;
+                                }
+                                recordState(st);
+                                tkTimer.textContent = '预览中';
+                                tkTimer.className = 'tk-timer';
+                                tkMeta.textContent = '只读画面 · 操作需等待 AI 请求接管';
+                                return;
+                            }
                             // 心跳：既用于算延迟/判活，也让内存进度条实时刷新
                             recordState(st);
                             tkState = Object.assign(tkState || {}, { session: st });
@@ -4677,7 +4810,7 @@ if (!window.AstrBotPluginPage) {
                                 exitTakeover();
                                 return;
                             }
-                            updateTimer(st);
+                            if (!tkPreviewMode) updateTimer(st);   // 预览态不显示接管倒计时
                             if (st.memory) {
                                 renderMemory(st.memory);
                                 showClosedAlert(st.memory.last_close,
@@ -4688,8 +4821,17 @@ if (!window.AstrBotPluginPage) {
                     }
                 }
             }, {}).then(id => {
+                if (gen !== tkSubGen) {
+                    // 落定前已退出/重订：立即退订该 id，避免订阅泄漏或双订阅
+                    if (id && bridge.unsubscribeSSE) {
+                        try { bridge.unsubscribeSSE(id); } catch (e) { /* 忽略 */ }
+                    }
+                    return;
+                }
                 tkSubId = id;
             }).catch(e => {
+                tkSubId = null;
+                lastSubAttempt = Date.now();
                 showOverlay('画面订阅失败: ' + e.message);
             });
         }
@@ -4788,7 +4930,7 @@ if (!window.AstrBotPluginPage) {
         }
 
         async function sendAction(action, data) {
-            if (!tkActiveFlag) return;
+            if (!tkActiveFlag || tkPreviewMode) return;   // 双保险：预览只读不可写
 
             if (isDroppable(action, data) && tkSendBusy) {
                 return;            // 移动类事件：忙时直接丢弃，避免队列堆积导致画面滞后
@@ -4897,7 +5039,10 @@ if (!window.AstrBotPluginPage) {
         window.addEventListener('mouseup', ev => {
             if (!tkActiveFlag || !gesture) return;
             const pt = normPoint(ev);
-            if (pt) gestureEnd(pt);
+            if (pt) { gestureEnd(pt); return; }
+            // 落点在图像外：手势作废但仍要清理，避免远端按钮卡在按下态
+            if (gesture.longPressTimer) { clearTimeout(gesture.longPressTimer); gesture.longPressTimer = null; }
+            gesture = null;
         });
         tkStage.addEventListener('contextmenu', ev => ev.preventDefault());
 
@@ -4922,6 +5067,11 @@ if (!window.AstrBotPluginPage) {
             if (!tkActiveFlag || !gesture) return;
             const pt = normPoint(ev);
             if (pt) gestureEnd(pt);
+            else {
+                // 落点在图像外：同样清理手势，避免悬挂
+                if (gesture.longPressTimer) { clearTimeout(gesture.longPressTimer); gesture.longPressTimer = null; }
+                gesture = null;
+            }
             tkCursor.classList.remove('on');
         }, { passive: false });
         // 触摸被系统取消（来电、通知栏下拉、误判为滚动等）：
@@ -4984,6 +5134,8 @@ if (!window.AstrBotPluginPage) {
 
         document.addEventListener('keydown', ev => {
             if (!tkActiveFlag || !isTakeoverPageVisible()) return;
+            // 确认弹窗打开期间按键不透传远端（Esc 关弹窗由专用处理器负责）
+            if (confirmMask.classList.contains('show')) return;
             // 焦点在本地输入框（打字框/搜索框等）时不劫持
             const target = ev.target;
             if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA'
@@ -4994,6 +5146,9 @@ if (!window.AstrBotPluginPage) {
             if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
 
             const key = TK_KEY_MAP[ev.key] || ev.key;
+
+            // 原生全屏中 Esc 由浏览器退出全屏，不转发远端
+            if (key === 'Escape' && (document.fullscreenElement || document.webkitFullscreenElement)) return;
 
             // 单字符键 → 走“文本输入”，让远端按键入处理（兼容中文与输入法）
             if (key.length === 1) {
@@ -5058,44 +5213,104 @@ if (!window.AstrBotPluginPage) {
             } catch (e) { showTkStatus(e.message, 'error'); }
         });
 
-        document.getElementById('tkFullBtn').addEventListener('click', () => {
-            try {
-                if (document.fullscreenElement) document.exitFullscreen();
-                else tkStage.requestFullscreen();
-            } catch (e) { showTkStatus('全屏不支持: ' + e.message, 'error'); }
+        document.getElementById('tkFullBtn').addEventListener('click', async () => {
+            const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+            if (fsEl) {
+                try { await (document.exitFullscreen ? document.exitFullscreen() : document.webkitExitFullscreen()); } catch (e) {}
+                return;
+            }
+            // 依次尝试标准 API 与各厂商前缀（iPad Safari 只认 webkitRequestFullscreen）
+            const req = tkStage.requestFullscreen || tkStage.webkitRequestFullscreen || tkStage.webkitRequestFullScreen
+                || tkStage.mozRequestFullScreen || tkStage.msRequestFullscreen;
+            if (req) {
+                try {
+                    await req.call(tkStage); // Promise 拒绝必须捕获，否则静默失败
+                    return;
+                } catch (e) {
+                    showTkStatus('浏览器拒绝了全屏：' + (e && e.message ? e.message : e), 'error');
+                    return;
+                }
+            }
+            // 兜底：CSS 伪全屏（iPhone Safari 不支持任意元素原生全屏）
+            const on = document.body.classList.toggle('tk-fs-css');
+            if (on) showTkStatus('已进入伪全屏（此浏览器不支持原生全屏）', 'info');
+            updateTkFullLabel();
+        });
+        function updateTkFullLabel() {
+            const on = !!(document.fullscreenElement || document.webkitFullscreenElement) || document.body.classList.contains('tk-fs-css');
+            document.getElementById('tkFullBtn').textContent = on ? '退出全屏' : '全屏';
+        }
+        document.addEventListener('fullscreenchange', updateTkFullLabel);
+        document.addEventListener('webkitfullscreenchange', updateTkFullLabel);
+        // 伪全屏退出按钮：阻断冒泡，防止误把点击透传给远端浏览器
+        const tkFsExitBtn = document.getElementById('tkFsExit');
+        ['mousedown', 'mouseup', 'touchstart', 'touchend', 'click'].forEach(t =>
+            tkFsExitBtn.addEventListener(t, ev => ev.stopPropagation()));
+        tkFsExitBtn.addEventListener('click', () => {
+            document.body.classList.remove('tk-fs-css');
+            // 原生全屏态下按钮同样可见可点：一并退出原生全屏
+            const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+            if (fsEl) {
+                try {
+                    const p = document.exitFullscreen
+                        ? document.exitFullscreen()
+                        : document.webkitExitFullscreen();
+                    if (p && p.catch) p.catch(() => {});
+                } catch (e) { /* 忽略 */ }
+            }
+            updateTkFullLabel();
         });
 
         document.getElementById('tkRefreshBtn').addEventListener('click', loadTakeoverStatus);
         document.getElementById('tkRetryBtn').addEventListener('click', loadTakeoverStatus);
 
         // ---- 自动检测最佳画质 ----
-        // 思路：向服务端连续请求已知大小的数据块，测出端到端实际吞吐（含 SSE 通道
-        // 与用户本地网络），按目标帧率反推可持续的单帧大小，取 80% 作为预算，
+        // 思路：持续 15 秒向服务端连续请求已知大小的数据块（含 SSE 通道
+        // 与用户本地网络的端到端链路），用「总字节 / 总耗时」算平均吞吐，
+        // 按目标帧率反推可持续的单帧大小，取 80% 作为预算，
         // 再映射为 JPEG quality + 最大宽度。
+        // 15 秒长检测的原因：几秒的抽样容易把瞬时峰值当容量，投屏一段时间后
+        // 才暴露卡顿；持续压测测出的是真正扛得住的吞吐。
         document.getElementById('tkProbeBtn').addEventListener('click', async () => {
             const info = document.getElementById('tkProbeInfo');
             const btn = document.getElementById('tkProbeBtn');
             btn.disabled = true;
             info.textContent = '检测中…';
             try {
-                const SAMPLE_KB = 120;     // 单次样本大小
-                const ROUNDS = 5;          // 采样次数
-                const TARGET_FPS = 10;     // 目标帧率（变化驱动，10fps 足够流畅）
+                const SAMPLE_KB = 120;      // 单次样本大小
+                const DURATION_MS = 15000;  // 持续检测时长：15 秒
+                const TARGET_FPS = 10;      // 目标帧率（变化驱动，10fps 足够流畅）
 
-                let bestKBps = 0;
-                for (let i = 0; i < ROUNDS; i++) {
-                    const t0 = performance.now();
-                    const res = await bridge.apiPost('takeover_probe', { size_kb: SAMPLE_KB });
-                    const dt = (performance.now() - t0) / 1000;
-                    if (!res || !res.success || !res.payload) throw new Error('探测失败');
-                    const bytes = res.payload.length * 0.75;   // base64 → 原始字节
-                    const kbps = (bytes / 1024) / Math.max(dt, 0.001);
-                    if (kbps > bestKBps) bestKBps = kbps;
-                    info.textContent = `检测中… ${i + 1}/${ROUNDS}（当前 ${kbps.toFixed(0)} KB/s）`;
+                // 15 秒持续压测：连续请求样本直到时长耗尽，
+                // 用「总字节 / 总耗时」算平均吞吐（比旧版 5 次抽样取峰值真实）
+                let totalBytes = 0, rounds = 0, failRounds = 0;
+                const t0 = performance.now();
+                while (performance.now() - t0 < DURATION_MS) {
+                    // 单次请求 3 秒超时：接口挂起不会把按钮永久卡死
+                    let res = null;
+                    try {
+                        res = await Promise.race([
+                            bridge.apiPost('takeover_probe', { size_kb: SAMPLE_KB }),
+                            new Promise((_, rej) => setTimeout(() => rej(new Error('单次探测超时')), 3000)),
+                        ]);
+                    } catch (e) { res = null; }
+                    if (!res || !res.success || !res.payload) {
+                        failRounds++;   // 计为失败样本，继续下一次探测
+                        continue;
+                    }
+                    totalBytes += res.payload.length * 0.75;   // base64 → 原始字节
+                    rounds++;
+                    const el = performance.now() - t0;
+                    const avgKBps = (totalBytes / 1024) / Math.max(el / 1000, 0.001);
+                    info.textContent = `检测中… ${Math.round(el / 1000)}s / 15s（平均 ${avgKBps.toFixed(0)} KB/s，已测 ${rounds} 次）`;
                 }
 
+                if (!rounds) throw new Error('探测失败：无有效样本');
+                const sec = (performance.now() - t0) / 1000;
+                const avgKBps = (totalBytes / 1024) / Math.max(sec, 0.001);  // 持续平均吞吐
+
                 // 单帧预算：取 80% 吞吐，按目标帧率分摊
-                const budgetKB = (bestKBps * 0.8) / TARGET_FPS;
+                const budgetKB = (avgKBps * 0.8) / TARGET_FPS;
                 const budgetBytes = budgetKB * 1024;
 
                 // 映射到画质与宽度：经验值 —— 1280 宽下 quality 70 约 90-160KB/帧
@@ -5112,7 +5327,7 @@ if (!window.AstrBotPluginPage) {
                 document.getElementById('takeover_max_width').value = width;
 
                 info.textContent = '';
-                const msg = `检测完成：实测约 ${bestKBps.toFixed(0)} KB/s，` +
+                const msg = `检测完成：15 秒持续实测平均 ${avgKBps.toFixed(0)} KB/s（共 ${rounds} 次），` +
                             `按 ${TARGET_FPS}fps 预留 80% 预算 → 画质 ${quality}、宽度 ${width}px。记得点「保存配置」。`;
                 if (typeof askConfirm === 'function') {
                     await askConfirm(msg, { title: '检测结果', okText: '知道了', danger: false });
@@ -5899,7 +6114,9 @@ if (!window.AstrBotPluginPage) {
             if (result === 'timeout') {
                 console.warn('[QZoneTools] bridge.ready() timed out, continuing anyway');
             }
-            await loadConfig();
+            try { await loadConfig(); } catch (e) {
+                console.warn('[QZoneTools] loadConfig 初始化失败:', e);
+            }
         })();
     </script>
 </body>

@@ -80,27 +80,45 @@ class BrowserDownloader:
 
     async def _download_impl(self, browser: str) -> tuple[bool, str]:
         async with self._global_lock:
-            ok, msg = await self._ensure_playwright()
-            if not ok:
-                return False, msg
+            try:
+                ok, msg = await self._ensure_playwright()
+                if not ok:
+                    return False, msg
 
-            if await self._browser_installed(browser):
-                logger.info(f"{browser} 已存在，进行完整性验证")
+                if await self._browser_installed(browser):
+                    logger.info(f"{browser} 已存在，进行完整性验证")
+                    if await self.verify_browser(browser, browsers_dir=self.browsers_dir):
+                        return True, f"{browser} 已安装且可用"
+                    else:
+                        logger.warning(f"{browser} 已存在但不可用，重新安装")
+
+                ok, msg = await self._install_browser(browser)
+                if not ok:
+                    return False, msg
+
                 if await self.verify_browser(browser, browsers_dir=self.browsers_dir):
-                    return True, f"{browser} 已安装且可用"
-                else:
-                    logger.warning(f"{browser} 已存在但不可用，重新安装")
+                    return True, f"{browser} 下载并验证成功"
 
-            ok, msg = await self._install_browser(browser)
-            if not ok:
-                return False, msg
-
-            if await self.verify_browser(browser, browsers_dir=self.browsers_dir):
-                return True, f"{browser} 下载并验证成功"
-
-            return False, f"{browser} 下载完成，但启动验证失败"
+                return False, f"{browser} 下载完成，但启动验证失败"
+            except Exception as e:
+                # 兜底：任何异常都转成 (False, msg)。下载任务是共享 Task，
+                # 异常直接上抛会炸掉所有 await 它的调用方
+                logger.error(f"{browser} 下载流程异常: {e}", exc_info=True)
+                return False, f"下载失败: {e}"
 
     # ================== playwright ==================
+
+    @staticmethod
+    async def _terminate_proc(proc) -> None:
+        """超时/取消时回收子进程（kill + wait），避免僵尸残留或锁被永久占用。"""
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            await proc.wait()
+        except Exception:
+            pass
 
     async def _ensure_playwright(self) -> tuple[bool, str]:
         if await self._run("playwright", "--version"):
@@ -119,7 +137,16 @@ class BrowserDownloader:
             stderr=subprocess.PIPE,
             env=self.env,
         )
-        _, stderr = await proc.communicate()
+        try:
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=900)
+        except asyncio.TimeoutError:
+            # 超时清理：杀掉 pip 子进程并回收，避免卡死永久持有 _global_lock
+            logger.error("pip install playwright 超时（15 分钟）")
+            await self._terminate_proc(proc)
+            return False, "安装超时"
+        except asyncio.CancelledError:
+            await self._terminate_proc(proc)
+            raise
 
         if proc.returncode != 0:
             err = stderr.decode(errors="ignore")
@@ -160,7 +187,17 @@ class BrowserDownloader:
             env=self.env,
         )
 
-        stdout, stderr = await proc.communicate()
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=900)
+        except asyncio.TimeoutError:
+            # 超时清理：杀掉 playwright install 子进程并回收，
+            # 避免卡死永久持有 _global_lock
+            logger.error(f"{browser} 下载超时（15 分钟）")
+            await self._terminate_proc(proc)
+            return False, "安装超时"
+        except asyncio.CancelledError:
+            await self._terminate_proc(proc)
+            raise
 
         if proc.returncode == 0:
             logger.info(f"{browser} 下载完成")
@@ -268,64 +305,85 @@ class BrowserDownloader:
         except ModuleNotFoundError:
             return False
 
-        # 确保子进程用对的浏览器目录（关键：避免走默认缓存路径）
+        # 确保子进程用对的浏览器目录（关键：避免走默认缓存路径）。
+        # 这里改写的是进程级环境变量，结束时必须在 finally 里恢复原值，
+        # 避免污染全局（原先不存在则移除）
+        old_pw_path = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
         if browsers_dir:
             os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(browsers_dir)
 
-        args = [
-            "--mute-audio",
-            "--disable-gpu",
-            "--disable-dev-shm-usage",
-            "--disable-extensions",
-            # 容器内以 root 运行，Chromium 沙箱需要显式关闭，否则可能启动失败
-            "--no-sandbox",
-            "--disable-setuid-sandbox",
-        ]
+        # 以下旗标仅 Chromium 认识；webkit / firefox 传了会直接启动失败
+        # （webkit 报 Cannot parse arguments: Unknown option），导致校验
+        # 永远不过 → 被迫只能用 Chrome。非 Chromium 内核不传 args。
+        if browser == "chromium":
+            args = [
+                "--mute-audio",
+                "--disable-gpu",
+                "--disable-dev-shm-usage",
+                "--disable-extensions",
+                # 容器内以 root 运行，Chromium 沙箱需要显式关闭，否则可能启动失败
+                "--no-sandbox",
+                "--disable-setuid-sandbox",
+            ]
+        else:
+            args = []
 
         deps_tried = False
-        async with BrowserDownloader._verify_lock:
-            for attempt in range(retries + 1):
-                last_err = ""
-                try:
-                    async with async_playwright() as p:
-                        launcher = getattr(p, browser, None)
-                        if launcher is None:
-                            logger.error(f"不支持的浏览器类型: {browser}")
-                            return False
-                        b = await asyncio.wait_for(
-                            launcher.launch(headless=True, args=args), timeout=60
+        try:
+            async with BrowserDownloader._verify_lock:
+                for attempt in range(retries + 1):
+                    last_err = ""
+                    try:
+                        async with async_playwright() as p:
+                            launcher = getattr(p, browser, None)
+                            if launcher is None:
+                                logger.error(f"不支持的浏览器类型: {browser}")
+                                return False
+                            b = await asyncio.wait_for(
+                                launcher.launch(headless=True, args=args,
+                                                timeout=60000),
+                                timeout=60,
+                            )
+                            try:
+                                await b.close()
+                            finally:
+                                # close() 只发关闭请求，不等子进程退出；
+                                # 必须回收，否则留下僵尸进程
+                                await BrowserDownloader._reap_children()
+                        return True
+                    except asyncio.TimeoutError:
+                        logger.warning(f"{browser} 启动验证超时（第 {attempt + 1} 次）")
+                        # 超时路径上浏览器子进程可能已被拉起但无人管理，
+                        # 用现成的回收函数清理，避免僵尸残留
+                        await BrowserDownloader._reap_children()
+                    except Exception as e:
+                        last_err = str(e)
+                        logger.warning(
+                            f"{browser} 启动验证失败（第 {attempt + 1} 次）: {last_err[:200]}"
                         )
-                        try:
-                            await b.close()
-                        finally:
-                            # close() 只发关闭请求，不等子进程退出；
-                            # 必须回收，否则留下僵尸进程
-                            await BrowserDownloader._reap_children()
-                    return True
-                except asyncio.TimeoutError:
-                    logger.warning(f"{browser} 启动验证超时（第 {attempt + 1} 次）")
-                except Exception as e:
-                    last_err = str(e)
-                    logger.warning(
-                        f"{browser} 启动验证失败（第 {attempt + 1} 次）: {last_err[:200]}"
-                    )
 
-                    # 缺系统库 → 自动补装一次，然后立即重试
-                    if (auto_install_deps and not deps_tried
-                            and BrowserDownloader._is_missing_deps_error(last_err)):
-                        deps_tried = True
-                        logger.info(f"{browser} 缺少系统依赖，尝试自动安装...")
-                        ok, msg = await BrowserDownloader.install_system_deps(browser)
-                        if ok:
-                            # 让动态库缓存生效后再验证
-                            await asyncio.sleep(1.0)
-                            continue
+                        # 缺系统库 → 自动补装一次，然后立即重试
+                        if (auto_install_deps and not deps_tried
+                                and BrowserDownloader._is_missing_deps_error(last_err)):
+                            deps_tried = True
+                            logger.info(f"{browser} 缺少系统依赖，尝试自动安装...")
+                            ok, msg = await BrowserDownloader.install_system_deps(browser)
+                            if ok:
+                                # 让动态库缓存生效后再验证
+                                await asyncio.sleep(1.0)
+                                continue
 
-                if attempt < retries:
-                    await asyncio.sleep(1.5 * (attempt + 1))
+                    if attempt < retries:
+                        await asyncio.sleep(1.5 * (attempt + 1))
 
-            logger.error(f"{browser} 启动验证失败: 已重试 {retries} 次仍不可用")
-            return False
+                logger.error(f"{browser} 启动验证失败: 已重试 {retries} 次仍不可用")
+                return False
+        finally:
+            # 恢复进程环境变量：验证用完即还原，原先不存在则移除
+            if old_pw_path is None:
+                os.environ.pop("PLAYWRIGHT_BROWSERS_PATH", None)
+            else:
+                os.environ["PLAYWRIGHT_BROWSERS_PATH"] = old_pw_path
 
     # ================== utils ==================
 

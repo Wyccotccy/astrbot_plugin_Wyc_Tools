@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -237,13 +238,26 @@ class ActionOverlay:
                     # 无图标时退化为绘制准星
                     self._draw_crosshair(base, px, py, item_text, font)
 
-            # 落盘：文件名带上动作与坐标指纹，避免同一张截图的多次标注互相覆盖
+            # 落盘：文件名带原图内容的 md5 指纹（前 8 位）+ 动作/坐标指纹，
+            # 不同内容的输出不会同名互踩；先写唯一 .tmp 再 os.replace
+            # 原子落盘，避免并发下读到半张图
+            try:
+                with open(screenshot_path, "rb") as f:
+                    src_sig = hashlib.md5(f.read()).hexdigest()[:8]
+            except Exception:
+                src_sig = "nofp"   # 原图读取失败时退化为无内容指纹
             sig = hashlib.md5(
                 f"{action}|{pts}|{label}".encode("utf-8")
             ).hexdigest()[:8]
-            out_name = f"annotated_{Path(screenshot_path).stem}_{action}_{sig}.png"
+            out_name = (
+                f"annotated_{Path(screenshot_path).stem}_{action}_{sig}_{src_sig}.png"
+            )
             out_path = self.cache_dir / out_name
-            base.convert("RGB").save(str(out_path), format="PNG")
+            tmp_path = out_path.with_name(
+                f"{out_path.stem}.{uuid.uuid4().hex[:8]}.tmp"
+            )
+            base.convert("RGB").save(str(tmp_path), format="PNG")
+            os.replace(str(tmp_path), str(out_path))
             return str(out_path)
 
         except Exception as e:
@@ -328,6 +342,12 @@ class ActionOverlay:
     def clear_cache(self, keep: int = 50) -> None:
         """清理叠加缓存，仅保留最新的 keep 个文件。"""
         try:
+            # 原子写残留的 .tmp 半成品一律清掉（正常流程中它们瞬间即被改名）
+            for p in self.cache_dir.glob("annotated_*.tmp"):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
             files = sorted(
                 self.cache_dir.glob("annotated_*.png"),
                 key=lambda p: p.stat().st_mtime,

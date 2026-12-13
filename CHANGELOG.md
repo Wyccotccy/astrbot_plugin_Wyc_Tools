@@ -1,3 +1,52 @@
+## [5.10.5] - 2026-12-13（大版本整合：内部 5.10.2 → 5.11.2 全部并入）
+
+### ✨ 浏览器接管
+
+- **投屏跟随升级**：跟随当前标签页与弹窗（context page 事件），多订阅者架构，断线重连不丢帧
+- **常驻只读预览**：退出接管后画面不消失，WebUI 持续显示浏览器状态（预览模式严格只读）
+- **全屏修复**：`requestFullscreen` Promise 拒绝捕获 + Safari/iPad `webkitRequestFullscreen` 前缀 + iPhone CSS 伪全屏兜底；舞台内置退出按钮（防误触透传）；原生全屏画面 contain 适配不裁切
+- **页面生命周期自愈**：`page.on("close")` 即时摘除死页并修正索引；程序化建页与弹窗事件去重（修复 all_pages 双份登记）；CDP 全链路 5s 超时防卡死；非 Chromium 引擎投屏/触摸守卫
+- **画质检测重做**：15 秒持续压测求平均带宽，自动映射 JPEG 质量/最大宽度；单请求 3 秒超时防卡死
+- 接管结束收尾截图不再自动拉起已死的浏览器；投屏清理不再为退订一个回调重启浏览器
+
+### ✨ Py 无限沙箱（危险功能，默认关闭）
+
+- WebUI 新增开关：解除 `run_python_code` 的 import 黑名单、正则禁令、rlimit，继承宿主环境变量
+- **单次最长 30 分钟自动关闭**：倒计时落盘（重启不重置）、到期自动关配置并落盘、懒武装兜底任何开启路径
+- 开启需 WebUI 二次确认；执行输出标注 `[无限沙箱模式]`；开关/到期均有日志审计
+
+### ✨ 其他新增 / 修复
+
+- 工作区文件管理：二进制下载通道（base64，≤20MB，`asyncio.to_thread`），修复 webp 等下载损坏；预览截断 1MB
+- 15 秒画质检测按钮（接管页）
+- 适配 AstrBot 4.30.4：唤醒走 `context.agent.run_turn(umo=, input_message=[PlainInput, ImageInput], send_to_user=)`，`await run.result()` 失败自动转兜底
+
+### 🛡️ 安全
+
+- python 沙箱移除 `import os as __os__` 注入（历史漏洞：用户代码可借 `__os__` 绕过 AST 禁令任意操作文件系统）
+- 工作区文件预览/下载：realpath 目录逃逸校验（含软链）
+- `_load_image_bytes`：`allow_redirects=False` + `iter_chunked` 边下边限（15MB），封 SSRF 重定向绕过
+- `receive_online_file_tool` / `send_file_tool`：文件名净化 + CQ 码转义 + 大小上限
+- 自定义工具 screenshot/images 回传路径统一过工作区白名单校验
+- 浏览器内存统计改为仅统计本插件进程子树，不再误关宿主机无关 Chrome
+
+### 🐛 稳定性（95 项：高 6 / 中 41 / 低 48）
+
+- 接管重入挤掉旧会话不再丢失 `_fire_finished` 唤醒回调；卸载时 `takeover_manager.shutdown()` + 预览 Viewer 全量关闭
+- `_fallback_notify` 只发用户可读文案，内部指令/工具名不再泄进 QQ 群
+- 预览 keeper 异常处理移入循环内（瞬时异常不再永久退出）；核心更换检测用强引用 `is not` 替代 `id()`
+- 投屏 subscribe/stop 加 `asyncio.Lock` 互斥；`_reattach_cast` 失败 detach + 旧帧回调失效判定
+- supervisor：在飞计数防空闲误杀、terminate 10s 超时防锁死、配置正值兜底
+- downloader：pip/playwright 安装 900s 超时 + kill；`(bool, msg)` 契约兜底；env 修改 finally 恢复
+- 记忆 JSON 原子写（tmp+replace）+ 损坏 `.bak-corrupt` 留底；`m.get("id")` 防脏数据崩溃
+- `daily` 定时任务执行成功后顺延一天（recurrence 真正生效）；失败任务标 `-1` 可重试
+- 收藏 `_save` 返回值穿透（写盘失败回滚内存）；JSON 损坏留底
+- 刻度底图移出包体目录（数据目录缓存 + 原子写 + 损坏自愈）；`clear_cache` 不再误删共享缓存
+- 前端：enterPreview 严格只读（`tkActiveFlag` 复位 + `sendAction` 双保险）、SSE 代次防泄漏 + 5s 退避重连、手势越界清理防幽灵操作、确认弹窗期间按键不透传、队列退出清空、指标定时器回收
+- `set_status`/自动恢复任务互斥取消；`_parse_time` 范围校验；`chat_type` 校验
+
+> 全部改动在 AstrBot v4.30.4 / Python 3.12 / Docker 环境完成：py_compile、模块导入、JS `node --check`、收藏/图片/刻度冒烟测试与 chromium 投屏全链路实测（订阅收帧、去重、关页自愈、退订清理）。
+
 ## [5.10.1] - 2026-11-08
 
 ### ✨ 新增：记忆外部 API 支持删除单条记忆

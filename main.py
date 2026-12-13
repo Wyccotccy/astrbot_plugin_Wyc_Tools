@@ -47,6 +47,7 @@ from .core.ticks_overlay import TickOverlay
 from .core.action_overlay import ActionOverlay
 from .core.takeover import (
     TakeoverManager,
+    Viewer,
     REASON_USER_END, REASON_IDLE_TIMEOUT, REASON_MAX_TIMEOUT,
     REASON_BROWSER_GONE, REASON_ABORTED, REASON_TEXT,
 )
@@ -97,6 +98,7 @@ CONFIG_SAVE_WHITELIST = {
     "ssrf_blocked_urls", "ssrf_custom_blocked_ranges",
     "python_run_auto_image_enabled",
     "resolve_image_restricted", "run_python_sandbox_enabled",
+    "py_sandbox_unlimited",
     "docker_container_name", "napcat_container_name",
     "tool_permissions",
     # 浏览器
@@ -433,12 +435,30 @@ class MemoryManager:
         try:
             with open(self._file_path, 'r', encoding='utf-8') as f:
                 return json.load(f)
-        except Exception:
+        except Exception as e:
+            # 修复：解析失败不再静默回空（会导致下次保存清空全部记忆），
+            # 先把损坏文件改名留底（已存在同名留底则跳过，避免覆盖），再返回空。
+            try:
+                backup_path = self._file_path + ".bak-corrupt"
+                if os.path.exists(self._file_path) and not os.path.exists(backup_path):
+                    os.replace(self._file_path, backup_path)
+                    logger.error(
+                        f"[MemoryManager] memories.json 解析失败，已留底到 {backup_path}: {_safe_error_msg(e)}"
+                    )
+                elif os.path.exists(self._file_path):
+                    logger.error(
+                        f"[MemoryManager] memories.json 解析失败且留底已存在，原文件保留未动: {_safe_error_msg(e)}"
+                    )
+            except Exception as backup_err:
+                logger.error(f"[MemoryManager] memories.json 留底失败: {_safe_error_msg(backup_err)}")
             return {"memories": []}
 
     def _save_data(self, data: dict):
-        with open(self._file_path, 'w', encoding='utf-8') as f:
+        # 修复：改为 tmp 文件 + os.replace 原子写，避免写入中途损坏后丢失全部记忆
+        tmp_path = self._file_path + ".tmp"
+        with open(tmp_path, 'w', encoding='utf-8') as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, self._file_path)
 
     def _get_timestamp(self) -> str:
         return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -451,7 +471,8 @@ class MemoryManager:
         user_memories = [m for m in memories if m.get("user_id") == str(user_id)]
         if len(user_memories) > self.max_memories_per_user:
             user_memories.sort(key=lambda x: x.get("updated_at", ""))
-            to_delete_ids = [m["id"] for m in user_memories[:len(user_memories) - self.max_memories_per_user]]
+            # 修复：用 .get("id") 并跳过 None，避免缺 id 键时 KeyError
+            to_delete_ids = [mid for mid in (m.get("id") for m in user_memories[:len(user_memories) - self.max_memories_per_user]) if mid is not None]
             memories = [m for m in memories if m.get("id") not in to_delete_ids]
             self._save_data({"memories": memories})
             logger.info(f"[MemoryManager] 已清理用户 {user_id} 的 {len(to_delete_ids)} 条旧记忆")
@@ -819,7 +840,16 @@ class MemoryApiServer:
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
         site = web.TCPSite(runner, self.host, self.port)
-        await site.start()
+        try:
+            await site.start()
+        except Exception:
+            # 修复：端口占用等启动失败时，清理已 setup 的 runner，避免泄漏
+            try:
+                await runner.cleanup()
+            except Exception as cleanup_err:
+                logger.warning(f"[MemoryAPI] 启动失败后清理 runner 异常: {cleanup_err}")
+            self._runner = None
+            raise
         self._runner = runner
 
     async def _handle_delete_memory(self, request: "web.Request"):
@@ -1065,7 +1095,10 @@ class QzoneSession:
                 try:
                     cookies = await _safe_call_action(client, 'get_cookies', domain='qzone.qq.com')
                     self.cookie = cookies.get('cookies', '')
-                except:
+                except asyncio.CancelledError:
+                    # 修复：不再吞掉取消异常，保持协程取消语义
+                    raise
+                except Exception:
                     return False
             if not self.cookie:
                 return False
@@ -1390,6 +1423,10 @@ class QQStatusManager:
                 async def delayed_task():
                     await asyncio.sleep(delay_minutes * 60)
                     await self._execute_set_status(client, status_key, duration_minutes)
+                # 修复：覆盖前先安全取消旧的 pending_task（cancel 后置 None，不 await 以免阻塞）
+                if self.pending_task and not self.pending_task.done():
+                    self.pending_task.cancel()
+                self.pending_task = None
                 self.pending_task = asyncio.create_task(delayed_task())
                 return {"success": True, "msg": f"已设置定时状态：{delay_minutes}分钟后切换", "is_pending": True}
 
@@ -1412,6 +1449,10 @@ class QQStatusManager:
             self.status_end_time = datetime.now() + timedelta(minutes=duration_minutes)
             if self.db_manager:
                 await self.db_manager.save_status(status_key, status_info['name'], self.status_end_time)
+            # 修复：非 online 分支覆盖前先安全取消旧的 restore_task（cancel 后置 None，不 await 以免阻塞）
+            if self.restore_task and not self.restore_task.done():
+                self.restore_task.cancel()
+            self.restore_task = None
             self.restore_task = asyncio.create_task(self._auto_restore_online(client, duration_minutes))
             return {
                 "success": True,
@@ -1481,18 +1522,40 @@ class ScheduledCommandExecutor:
                     continue
                 execute_time = datetime.fromisoformat(execute_time_str)
                 if (now - execute_time).total_seconds() >= 0:
+                    # 修复：解析成功且 client 就绪、真正起跑后才 mark(2)；
+                    # 解析失败或 client 未就绪保持 executed=0 等下轮，避免坏任务被永久吞掉
+                    try:
+                        cmd_params = json.loads(cmd['params'])
+                    except (TypeError, ValueError) as parse_err:
+                        logger.error(f"[ScheduledCommandExecutor] 任务 {task_id} params 解析失败，留待下轮: {parse_err}")
+                        continue
+                    if not isinstance(cmd_params, dict):
+                        logger.error(f"[ScheduledCommandExecutor] 任务 {task_id} params 非 dict，留待下轮")
+                        continue
+                    if not self.plugin._client:
+                        logger.warning(f"[ScheduledCommandExecutor] client 未就绪，任务 {task_id} 留待下轮")
+                        continue
                     await self.db_manager.mark_command_executed(task_id, 2)
                     task = asyncio.create_task(
-                        self._execute_command(cmd['id'], cmd['command_type'], json.loads(cmd['params']), cmd.get('session_info'))
+                        self._execute_command(
+                            task_id, cmd['command_type'], cmd_params, cmd.get('session_info'),
+                            recurrence=str(cmd.get('recurrence') or "once"),
+                            execute_time_iso=execute_time_str,
+                        )
                     )
                     self.running_tasks[task_id] = task
             except Exception as e:
                 logger.error(f"[ScheduledCommandExecutor] 处理指令失败: {e}")
 
-    async def _execute_command(self, task_id: str, command_type: str, params: dict, session_info: dict = None):
+    async def _execute_command(self, task_id: str, command_type: str, params: dict, session_info: dict = None,
+                               recurrence: str = "once", execute_time_iso: str = ""):
+        # 修复：以 success 跟踪各分支真实执行结果；失败标 executed=-1（此前失败也标 1）
+        success = False
         try:
             client = self.plugin._client
             if not client:
+                logger.error(f"[ScheduledCommandExecutor] 任务 {task_id} 执行时 client 不可用，标记失败")
+                await self.db_manager.mark_command_executed(task_id, -1)
                 return
             if command_type == "qzone_post":
                 content = params.get("content", "")
@@ -1500,8 +1563,8 @@ class ScheduledCommandExecutor:
                 if not isinstance(images, list):
                     images = [images]
                 if content or images:
-                    success = await self.plugin.session.initialize(client)
-                    if success:
+                    init_ok = await self.plugin.session.initialize(client)
+                    if init_ok:
                         blobs = []
                         for ref in images:
                             blob = await self.plugin._load_image_bytes(ref)
@@ -1509,11 +1572,16 @@ class ScheduledCommandExecutor:
                                 blobs.append(blob)
                             else:
                                 logger.warning(f"[定时说说] 图片读取失败已跳过: {ref}")
-                        await self.plugin.qzone.publish_post(content or "", images=blobs)
+                        result = await self.plugin.qzone.publish_post(content or "", images=blobs)
+                        # publish_post 返回 {"success": bool, "msg": ...}，失败不得再标 executed=1
+                        success = bool(isinstance(result, dict) and result.get("success"))
+                else:
+                    success = True  # 空内容空图，无可发布内容，视为完成
             elif command_type == "status_change":
                 status = params.get("status", "online")
                 duration = params.get("duration_minutes", 30)
-                await self.plugin.status_manager.set_status(client, status, duration, 0)
+                result = await self.plugin.status_manager.set_status(client, status, duration, 0)
+                success = bool(isinstance(result, dict) and result.get("success"))
             elif command_type == "send_message":
                 target_id = params.get("target_id", "")
                 message = params.get("message", "")
@@ -1523,14 +1591,42 @@ class ScheduledCommandExecutor:
                         await _safe_call_action(client, 'send_group_msg', group_id=int(target_id), message=message)
                     else:
                         await _safe_call_action(client, 'send_private_msg', user_id=int(target_id), message=message)
+                success = True  # 发送抛异常会进入外层 except 标 -1
             elif command_type == "llm_remind":
                 prompt = params.get("prompt", "")
-                if prompt and session_info:
+                if not (prompt and session_info):
+                    # 修复：缺 prompt 或 session_info 无法投递提醒，标记失败而非假成功
+                    logger.error(f"[ScheduledCommandExecutor] 任务 {task_id} 缺 prompt 或 session_info，无法投递提醒")
+                    success = False
+                else:
                     unified_msg_origin = session_info.get('unified_msg_origin')
                     if unified_msg_origin:
                         remind_message = f"[定时提醒 #{task_id}]\n{prompt}"
                         await self.plugin.context.send_message(unified_msg_origin, MessageChain().message(remind_message))
-            await self.db_manager.mark_command_executed(task_id, 1)
+                        success = True
+                    else:
+                        logger.error(f"[ScheduledCommandExecutor] 任务 {task_id} session_info 缺 unified_msg_origin")
+                        success = False
+            if success and recurrence == "daily" and execute_time_iso:
+                # 修复：daily 任务成功后顺延 execute_time 一天并保持 executed=0，
+                # 否则 executed=1 后永不再触发（recurrence 此前只在保存链路出现）
+                try:
+                    next_time = datetime.fromisoformat(execute_time_iso)
+                    now = datetime.now()
+                    while next_time <= now:
+                        next_time += timedelta(days=1)
+                    await self.db_manager.save_scheduled_command(
+                        task_id, command_type, params, next_time, "daily", session_info
+                    )
+                    logger.info(f"[ScheduledCommandExecutor] daily 任务 {task_id} 已顺延至 {next_time.isoformat()}")
+                except Exception as reschedule_err:
+                    logger.error(f"[ScheduledCommandExecutor] daily 任务 {task_id} 顺延失败: {reschedule_err}")
+                    await self.db_manager.mark_command_executed(task_id, 1)
+            elif success:
+                await self.db_manager.mark_command_executed(task_id, 1)
+            else:
+                logger.error(f"[ScheduledCommandExecutor] 任务 {task_id} 执行失败，标记 executed=-1")
+                await self.db_manager.mark_command_executed(task_id, -1)
         except Exception as e:
             logger.error(f"[ScheduledCommandExecutor] 执行任务失败: {e}")
             await self.db_manager.mark_command_executed(task_id, -1)
@@ -1694,6 +1790,95 @@ class Main(Star):
         self.browser_action_push_text = self.config.get("browser_action_push_text", True)
         # 浏览器接管（v5.4.0）：AI 可把操作权临时交给 WebUI 上的真人用户
         self.takeover_manager = TakeoverManager(self.config)
+
+        # 常驻预览：浏览器运行期间始终订阅投屏帧，WebUI 随时可看画面
+        self._preview_frame: bytes | None = None
+        self._preview_viewers: dict = {}
+        # 修复：保存核心的强引用（不再是 id()），用 is not 比较判断核心更换，
+        # 避免 GC 复用地址导致 id 相同而误判"未更换"跳过订阅
+        self._preview_last_core = None
+        self._preview_keeper_task = None
+        # Py 无限沙箱：单次最长 30 分钟，到期自动关闭（倒计时落盘，重启可恢复）
+        self._py_unlimited_until = 0.0
+        self._py_unlimited_task = None
+        self._load_py_unlimited_state()
+
+    # ==================== Py 无限沙箱：单次最长 30 分钟自动关闭 ====================
+
+    def _py_unlimited_state_path(self) -> str:
+        return os.path.join(self.data_dir, "py_unlimited_state.json")
+
+    def _load_py_unlimited_state(self) -> None:
+        """启动时恢复无限沙箱倒计时：已到期则立即关闭并落盘。"""
+        try:
+            with open(self._py_unlimited_state_path(), encoding="utf-8") as f:
+                st = json.load(f)
+            until = float(st.get("until", 0) or 0)
+        except Exception:
+            until = 0.0
+        self._py_unlimited_until = until
+        if bool(self.config.get("py_sandbox_unlimited", False)):
+            if until <= time.time():
+                self._py_unlimited_disable(reason="启动时已超过 30 分钟时限")
+            else:
+                remain = int(until - time.time())
+                logger.info(f"[QZoneTools] Py 无限沙箱恢复倒计时（剩余 {remain}s）")
+                self._arm_py_unlimited_task()
+
+    def _arm_py_unlimited_task(self) -> None:
+        """武装到期自动关闭任务；无事件循环时延后到下次工具调用再武装。"""
+        if self._py_unlimited_task:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._py_unlimited_task = loop.create_task(self._py_unlimited_auto_off())
+
+    async def _py_unlimited_auto_off(self) -> None:
+        try:
+            remain = self._py_unlimited_until - time.time()
+            if remain > 0:
+                await asyncio.sleep(remain)
+            if self._py_unlimited_until and time.time() >= self._py_unlimited_until:
+                self._py_unlimited_disable(reason="30 分钟时限到，自动关闭")
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            logger.warning(f"[QZoneTools] 无限沙箱自动关闭任务异常: {_safe_error_msg(e)}")
+
+    def _py_unlimited_enable(self) -> None:
+        """开启（或续期路径不存在——每次开启都重新计 30 分钟）并落盘倒计时。"""
+        self._py_unlimited_until = time.time() + 1800  # 单次上限 30 分钟
+        try:
+            with open(self._py_unlimited_state_path(), "w", encoding="utf-8") as f:
+                json.dump({"until": self._py_unlimited_until}, f)
+        except Exception:
+            pass  # 落盘失败仅影响重启恢复，运行期倒计时照常
+        if self._py_unlimited_task:
+            self._py_unlimited_task.cancel()
+            self._py_unlimited_task = None
+        self._arm_py_unlimited_task()
+        logger.warning("[QZoneTools] Py 无限沙箱已开启（30 分钟后自动关闭）")
+
+    def _py_unlimited_disable(self, reason: str) -> None:
+        """关闭无限沙箱：清倒计时/状态文件，并把配置回写为 False 落盘。"""
+        self._py_unlimited_until = 0.0
+        if self._py_unlimited_task:
+            self._py_unlimited_task.cancel()
+            self._py_unlimited_task = None
+        try:
+            os.remove(self._py_unlimited_state_path())
+        except OSError:
+            pass
+        if bool(self.config.get("py_sandbox_unlimited", False)):
+            try:
+                self.config.update({"py_sandbox_unlimited": False})
+                if hasattr(self.config, "save_config") and callable(self.config.save_config):
+                    self.config.save_config()
+                logger.warning(f"[QZoneTools] Py 无限沙箱已关闭（{reason}）")
+            except Exception as e:
+                logger.error(f"[QZoneTools] Py 无限沙箱关闭失败: {_safe_error_msg(e)}")
 
     def _load_tool_enabled_flags(self) -> Dict[str, bool]:
         default_enabled = {
@@ -3062,7 +3247,7 @@ class Main(Star):
             return {"status": "error", "message": f"执行失败: {_safe_error_msg(e)}"}
 
         elapsed_ms = int((time.time() - started) * 1000)
-        self._record_custom_run(tool_name, res.get("status"), elapsed_ms)
+        await self._record_custom_run(tool_name, res.get("status"), elapsed_ms)
 
         status = res.get("status")
         if status not in ("success", "error"):
@@ -3081,7 +3266,7 @@ class Main(Star):
             out["screenshot"] = shot
         return out
 
-    def _record_custom_run(self, tool_name: str, status, elapsed_ms: int) -> None:
+    async def _record_custom_run(self, tool_name: str, status, elapsed_ms: int) -> None:
         """记录最近一次执行摘要（供列表页展示）。尽力而为，失败不影响返回。"""
         try:
             rec = (self._custom_tools or {}).get(tool_name)
@@ -3092,7 +3277,12 @@ class Main(Star):
                 "status": "success" if status == "success" else "error",
                 "ms": int(elapsed_ms),
             }
-            self._save_custom_tools(self._custom_tools)
+            # 修复：全量序列化写盘改为线程池执行，避免阻塞事件循环
+            # （本文件无 to_thread 先例，对齐 EmailSender 的 run_in_executor 写法）
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(
+                None, functools.partial(self._save_custom_tools, self._custom_tools)
+            )
         except Exception as e:
             logger.debug(f"[QZoneTools] 记录自定义工具运行摘要失败: {_safe_error_msg(e)}")
 
@@ -5809,6 +5999,10 @@ class Main(Star):
                 return {"status": "error", "message": "参数格式错误，必须是 JSON 字符串或字典。"}
         except json.JSONDecodeError:
             return {"status": "error", "message": "参数格式错误，必须是有效的 JSON 字符串。"}
+        # 修复：JSON 标量（如 "5"/"true"/"null"）解析成功但不是 dict，
+        # 会让后续必填参数校验抛 TypeError（且在 try 之外），先做类型校验
+        if not isinstance(args_dict, dict):
+            return {"status": "error", "message": "参数格式错误，必须是 JSON 对象（字典），例如 '{\"content\": \"你好\"}'。"}
         handler = available_tools[tool_name]["handler"]
         # 校验必填参数
         tool_params = available_tools[tool_name].get("parameters", {})
@@ -5984,13 +6178,12 @@ class Main(Star):
         """
         接管结束回调：合成一个事件投回会话，把 AI 唤醒并交回截图。
 
-        实现依据（AstrBot 4.28 官方机制）：
-        - `CronMessageEvent` 是框架自带的合成事件，其 `is_wake = True`
-          可直接通过唤醒检查阶段，无需 @ 或唤醒前缀；
-        - 事件投进 `context.get_event_queue()` 后，由 EventBus → Pipeline
-          正常跑完整流水线，等于"用户又发了条消息"，AI 会带着完整上下文继续；
-        - 截图以 `Image` 组件挂在事件上，框架的 collect_initial_request
-          会自动把它转成 image_urls 送给多模态模型，AI 能直接"看到"。
+        实现依据（AstrBot 4.30+ 官方机制，2026-12-13 适配）：
+        - 旧 `CronMessageEvent`（astrbot.core.cron.events）在 4.30 已移除；
+        - 现用 `context.agent.run_turn(umo, input_message, send_to_user=True)`，
+          框架内部构造 `AgentWakeupEvent`（is_wake=True），免 @ 过唤醒检查；
+        - 沿用该会话的人格、历史、工具、skills，等于"用户又发了条消息"；
+        - 截图以 `ImageInput(path=...)` 传入，框架转成 image_urls 送给模型。
         """
         ended_reason = sess.end_reason or REASON_ABORTED
         note = REASON_TEXT.get(ended_reason, "接管已结束。")
@@ -5998,7 +6191,9 @@ class Main(Star):
         # ---------- 1. 收尾截图（必须在停止投屏之后取，保证是最终画面）----------
         shot = None
         try:
-            if self.browser_supervisor:
+            # 修复：先判空 supervisor.browser；浏览器已死时 call("screenshot")
+            # 会自动重启整套浏览器只为一张截图，得不偿失，直接跳过
+            if self.browser_supervisor and self.browser_supervisor.browser:
                 shot = await self.browser_supervisor.call("screenshot")
                 if shot:
                     shot = self._convert_image(shot)
@@ -6039,67 +6234,66 @@ class Main(Star):
         await self._dispatch_wake_event(sess, body, shot)
 
     async def _dispatch_wake_event(self, sess, body: str, shot: str | None) -> None:
-        """合成一个"用户发来的消息"事件，投进事件队列唤醒 AI。"""
+        """把接管结果投回会话唤醒 AI（AstrBot 4.30+ AgentWakeup 机制）。
+
+        旧实现用 CronMessageEvent（astrbot.core.cron.events）合成事件，
+        4.30 起该模块已移除。改用官方推荐的 context.agent.run_turn()：
+        - 内部构造 AgentWakeupEvent（is_wake=True、_session_resolved=True），
+          群聊免 @ 直接过唤醒检查，并沿用该会话的人格、历史与工具配置；
+        - send_to_user=True 时 AI 的回复自动发回原会话；
+        - 截图用 ImageInput 挂进输入，框架转成 image_urls 给多模态模型。
+        """
         try:
-            from astrbot.core.cron.events import CronMessageEvent
-            from astrbot.core.platform.message_session import MessageSession
-            from astrbot.core.message.components import Image as _Image
-            from astrbot.core.message.components import At as _At
-            from astrbot.core.platform.message_type import MessageType as _MT
+            from astrbot.api.agents import ImageInput, PlainInput
         except Exception as e:
             logger.error(f"[Takeover] 唤醒所需模块不可用，回退为直发消息: {e}")
             await self._fallback_notify(sess, body, shot)
             return
 
-        try:
-            session = MessageSession.from_str(sess.umo)
-        except Exception as e:
-            logger.error(f"[Takeover] 无法解析会话 {sess.umo}: {e}")
-            await self._fallback_notify(sess, body, shot)
-            return
+        parts = [PlainInput(text=body)]
+        if shot and os.path.isfile(shot):
+            try:
+                parts.append(ImageInput(path=shot))
+            except Exception as e:
+                logger.warning(f"[Takeover] 截图附加失败，仅回文案: {e}")
 
         try:
-            ev = CronMessageEvent(
-                context=self.context,
-                session=session,
-                message=body,
-                sender_id=sess.self_id or "astrbot",
-                sender_name="接管完成",
-                message_type=session.message_type,
+            agent = getattr(self.context, "agent", None)
+            if agent is None:
+                raise RuntimeError("context.agent 服务不可用")
+            run = await agent.run_turn(
+                umo=sess.umo,
+                input_message=parts,
+                send_to_user=True,
             )
-
-            # 还原真实说话人：唤醒检查会用 sender_id 判权限，AI 也靠它认人
-            if sess.sender_id:
-                ev.message_obj.sender.user_id = sess.sender_id
-            ev.message_obj.group_id = sess.group_id or ""
-            if sess.sender_name:
-                ev.message_obj.sender.nickname = sess.sender_name
-
-            # 群聊必须补一个 @机器人：WakingCheckStage 对群消息只在
-            # 「@了机器人 / @全体 / 引用机器人」三种情况下判定为唤醒，
-            # 否则直接 stop_event 丢掉。私聊不需要。
-            if session.message_type == _MT.GROUP_MESSAGE and sess.self_id:
-                try:
-                    ev.message_obj.message.insert(0, _At(qq=sess.self_id))
-                except Exception as e:
-                    logger.warning(f"[Takeover] 补 @ 失败（群聊可能无法唤醒）: {e}")
-
-            # 截图挂到事件上：框架会自动转成 image_urls，AI 能直接看图
-            if shot and os.path.isfile(shot):
-                try:
-                    ev.message_obj.message.append(_Image.fromFileSystem(shot))
-                except Exception as e:
-                    logger.warning(f"[Takeover] 截图附加失败，仅回文案: {e}")
-
-            self.context.get_event_queue().put_nowait(ev)
-            logger.info(f"[Takeover] 唤醒事件已投递到 {sess.umo}")
+            logger.info(f"[Takeover] 唤醒已通过 AgentWakeup 提交到 {sess.umo}")
+            # 修复：run 句柄不再丢弃——保存强引用并等待 turn 结果，
+            # 提交后才失败（如执行异常）也能感知并走兜底通知
+            # （已核实 AstrBot 4.30 文档：run_turn 返回 AgentRun，支持 await run.result()）
+            self._wake_run_task = asyncio.create_task(self._await_wake_run(sess, run, shot))
         except Exception as e:
             logger.error(f"[Takeover] 投递唤醒事件失败: {e}", exc_info=True)
             await self._fallback_notify(sess, body, shot)
 
+    async def _await_wake_run(self, sess, run, shot) -> None:
+        """等待 run_turn 提交的 turn 完成；执行失败时兜底通知用户。"""
+        try:
+            await run.result()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"[Takeover] 唤醒 turn 执行失败: {e}", exc_info=True)
+            try:
+                await self._fallback_notify(sess, "", shot)
+            except Exception as notify_err:
+                logger.error(f"[Takeover] 唤醒失败后的兜底通知也失败: {notify_err}")
+
     async def _fallback_notify(self, sess, body: str, shot: str | None) -> None:
         """唤醒失败时的兜底：至少把结果和截图直接发给用户，不让信息丢失。"""
         try:
+            # 修复：body 含内部指令/工具名（如"可用 browser_screenshot 重新取图"），
+            # 不适合原样发进 QQ 群；兜底群发只保留用户可读短文案，
+            # 完整 body 仅经 _dispatch_wake_event 的 run_turn 注入会话
             chain = MessageChain()
             if shot and os.path.isfile(shot):
                 try:
@@ -6108,7 +6302,7 @@ class Main(Star):
                         chain = chain.image(_b64.b64encode(f.read()).decode())
                 except Exception:
                     chain = MessageChain()
-            await self.context.send_message(sess.umo, chain.message(body))
+            await self.context.send_message(sess.umo, chain.message("浏览器接管已结束"))
             logger.info("[Takeover] 已用兜底方式把接管结果发给用户")
         except Exception as e:
             logger.error(f"[Takeover] 兜底通知也失败: {e}", exc_info=True)
@@ -6161,6 +6355,9 @@ class Main(Star):
         "browser_input", "browser_hover", "browser_scroll", "browser_wait",
         "browser_zoom", "browser_screenshot", "browser_back", "browser_forward",
         "browser_tabs", "browser_chat",
+        # 修复：补入关闭类工具（注册名见 registry browser_close_tab/browser_close/close_page），
+        # 否则接管冻结期间 AI 仍可关闭浏览器/标签页
+        "browser_close", "browser_close_tab", "close_page",
     }
 
     # 工具名 → (动作名, 取坐标的方式)
@@ -6338,6 +6535,9 @@ class Main(Star):
             self.context.register_web_api(f"/{PLUGIN_NAME}/takeover_stream", self.handle_takeover_stream, ["GET"], "接管画面流(SSE)")
             self.context.register_web_api(f"/{PLUGIN_NAME}/takeover_action", self.handle_takeover_action, ["POST"], "接管操作注入")
             self.context.register_web_api(f"/{PLUGIN_NAME}/takeover_end", self.handle_takeover_end, ["POST"], "结束接管")
+
+            # 常驻预览守护：浏览器在跑就把预览挂到投屏上（WebUI 随时可看）
+            self._start_preview_keeper()
             self.context.register_web_api(f"/{PLUGIN_NAME}/takeover_probe", self.handle_takeover_probe, ["POST"], "接管画面带宽探测")
             self.context.register_web_api(f"/{PLUGIN_NAME}/tabs", self.handle_tabs, ["GET"], "标签页列表")
             self.context.register_web_api(f"/{PLUGIN_NAME}/tab_action", self.handle_tab_action, ["POST"], "标签页操作")
@@ -6864,6 +7064,14 @@ class Main(Star):
                     safe_config[k] = v
                 else:
                     logger.warning(f"[WebUI] 忽略未知配置项: {k}")
+            # Py 无限沙箱：开启时武装 30 分钟倒计时（落盘，重启可恢复）；关闭时清除
+            if safe_config.get("py_sandbox_unlimited") is True:
+                if not bool(self.config.get("py_sandbox_unlimited", False)):
+                    self._py_unlimited_enable()
+            elif safe_config.get("py_sandbox_unlimited") is False:
+                if bool(self.config.get("py_sandbox_unlimited", False)) or self._py_unlimited_until:
+                    self._py_unlimited_disable(reason="手动关闭")
+
             # 合并配置（保留未传入的字段）
             self.config.update(safe_config)
             if hasattr(self.config, 'save_config') and callable(self.config.save_config):
@@ -7195,6 +7403,12 @@ class Main(Star):
                     "memory": mem,
                     "running": False,
                 })
+            # 修复：调用前再次快照判空，收窄 TOCTOU 窗口——call() 发现 browser
+            # 为 None 会自动整套重启浏览器，只读查询不得拉起浏览器。
+            # 注：这是窗口收窄而非根治，根治需 supervisor 提供不自动启动的
+            # 只读调用通道（core/ 文件不在本次修复范围）。
+            if getattr(self.browser_supervisor, "browser", None) is None:
+                return jsonify({"success": False, "error": "浏览器未运行"})
             tabs = await self.browser_supervisor.call("tabs_detail")
             mem = None
             try:
@@ -7301,16 +7515,70 @@ class Main(Star):
             return jsonify({"success": False, "error": _safe_error_msg(e)})
 
     async def handle_takeover_stream(self):
-        """SSE 画面流：持续推送帧 + 状态。"""
+        """SSE 画面流：接管中推接管帧；无会话时退化为常驻预览（只读画面）。"""
         from starlette.responses import StreamingResponse
 
         mgr = self.takeover_manager
-        if not mgr.session:
-            return jsonify({"success": False, "error": "当前没有进行中的接管会话"})
 
-        viewer_id = uuid.uuid4().hex[:10]
+        if mgr.session and not mgr.session.finished.is_set():
+            viewer_id = uuid.uuid4().hex[:10]
+            return StreamingResponse(
+                mgr.stream_for(viewer_id),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache, no-transform",
+                    "X-Accel-Buffering": "no",
+                    "Connection": "keep-alive",
+                },
+            )
+
+        # ---- 无接管会话：常驻预览（浏览器运行中才有画面）----
+        core = getattr(self.browser_supervisor, "browser", None) \
+            if self.browser_supervisor else None
+        if core is None:
+            return jsonify({"success": False, "error": "浏览器未运行，暂无画面可预览"})
+
+        viewer = Viewer()
+        vid = uuid.uuid4().hex[:10]
+        self._preview_viewers[vid] = viewer
+
+        async def preview_gen():
+            def _sse_frame(frame: bytes) -> bytes:
+                b64 = base64.b64encode(frame).decode("ascii")
+                return f"event: frame\ndata: {b64}\n\n".encode("utf-8")
+
+            def _sse_state(payload: dict) -> bytes:
+                return (
+                    "event: state\ndata: "
+                    + json.dumps(payload, ensure_ascii=False) + "\n\n"
+                ).encode("utf-8")
+
+            try:
+                yield _sse_state({"preview": True, "ts": time.time()})
+                if self._preview_frame:
+                    yield _sse_frame(self._preview_frame)
+                last_beat = time.time()
+                while not viewer.closed:
+                    # 接管开始 → 通知前端切到接管流
+                    if mgr.session and not mgr.session.finished.is_set():
+                        yield _sse_state({"preview": True, "ended": True,
+                                          "ts": time.time()})
+                        break
+                    try:
+                        frame = await asyncio.wait_for(viewer.queue.get(), timeout=0.5)
+                        yield _sse_frame(frame)
+                    except asyncio.TimeoutError:
+                        pass
+                    except asyncio.CancelledError:
+                        break
+                    if time.time() - last_beat >= 2.0:
+                        yield _sse_state({"preview": True, "ts": time.time()})
+                        last_beat = time.time()
+            finally:
+                self._preview_viewers.pop(vid, None)
+
         return StreamingResponse(
-            mgr.stream_for(viewer_id),
+            preview_gen(),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache, no-transform",
@@ -7318,6 +7586,42 @@ class Main(Star):
                 "Connection": "keep-alive",
             },
         )
+
+    def _on_preview_frame(self, raw: bytes, size=None) -> None:
+        """常驻预览帧回调：缓存最新帧并推给所有预览订阅者。"""
+        self._preview_frame = raw
+        for v in list(self._preview_viewers.values()):
+            v.offer(raw)
+
+    async def _preview_keeper(self) -> None:
+        """每 2 秒对账：浏览器在跑就把常驻预览挂到投屏上（浏览器重启自动跟）。"""
+        # 修复：异常处理移入循环体内单次捕获——此前 try 包住整个 while，
+        # subscribe_cast 一次瞬时异常即守护永久退出（且仅 debug 日志）
+        while True:
+            try:
+                core = getattr(self.browser_supervisor, "browser", None) \
+                    if self.browser_supervisor else None
+                # 修复：用强引用 is not 比较判断核心更换；id() 在 GC 复用地址后会误判跳过订阅
+                if core is not None and core is not self._preview_last_core:
+                    await core.subscribe_cast(on_frame=self._on_preview_frame)
+                    self._preview_last_core = core
+                    logger.info("[Takeover] 常驻预览已订阅投屏（浏览器运行中）")
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning(f"[Takeover] 常驻预览对账失败（下轮重试）: {e}")
+            await asyncio.sleep(2.0)
+
+    def _start_preview_keeper(self) -> None:
+        """在有事件循环的上下文里启动预览守护；没有循环就跳过（等下次调用）。"""
+        if self._preview_keeper_task and not self._preview_keeper_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            logger.warning("[Takeover] 启动常驻预览守护失败：当前无事件循环")
+            return
+        self._preview_keeper_task = loop.create_task(self._preview_keeper())
 
     async def handle_takeover_action(self):
         """接收前端操作并注入浏览器。"""
@@ -7407,11 +7711,15 @@ class Main(Star):
             target_id = str(data.get("target_id", "")).strip()
             message = data.get("message", "").strip()
             send_time_str = data.get("send_time", "").strip()
-            chat_type = data.get("chat_type", "group").strip()
+            chat_type = str(data.get("chat_type", "group") or "").strip()
             if not target_id or not message or not send_time_str:
                 return jsonify({"success": False, "error": "参数缺失"})
             if not target_id.isdigit():
                 return jsonify({"success": False, "error": "目标ID必须是纯数字"})
+            # 修复：校验 chat_type ∈ {group, private}——执行侧仅按 group 分派，
+            # 任意其它值（含空串/非字符串）会被静默当私聊处理
+            if chat_type not in ("group", "private"):
+                return jsonify({"success": False, "error": "chat_type 仅支持 group 或 private"})
             parsed_time = self._parse_time(send_time_str)
             if not parsed_time:
                 return jsonify({"success": False, "error": "无法解析时间格式"})
@@ -7485,11 +7793,57 @@ class Main(Star):
                 return jsonify({"success": False, "error": "缺少 filename"})
             filename = os.path.basename(filename)
             filepath = os.path.join(self.workspace_dir, filename)
+            # 修复：basename 只防目录穿越，不防工作区内的符号链接逃逸；
+            # realpath 后必须仍位于工作区根前缀内（对齐 _safe_resolve_path 的做法）
+            try:
+                filepath = os.path.realpath(filepath)
+            except Exception:
+                return jsonify({"success": False, "error": "文件路径无效"})
+            ws_root = os.path.realpath(self.workspace_dir)
+            if not (filepath == ws_root or filepath.startswith(ws_root + os.sep)):
+                logger.warning(f"[WebUI] 工作区文件路径越界已拒绝: {filepath}")
+                return jsonify({"success": False, "error": "文件路径越界"})
             if not os.path.exists(filepath):
                 return jsonify({"success": False, "error": "文件不存在"})
+            if not os.path.isfile(filepath):
+                return jsonify({"success": False, "error": "不是普通文件"})
+
+            # download=1：二进制安全下载。旧实现按 UTF-8 文本读 +
+            # errors='ignore'，二进制/非 UTF-8 文件会被丢字节直接损坏。
+            if request.args.get("download", "") in ("1", "true", "True"):
+                size = os.path.getsize(filepath)
+                # 修复：上限 100MB → 20MB（全量 read+b64+jsonify 峰值内存约为
+                # 文件大小的 4 倍，100MB 并发下载足以 OOM）
+                max_size = 20 * 1024 * 1024
+                if size > max_size:
+                    return jsonify({"success": False,
+                                    "error": f"文件过大（{size // 1024 // 1024}MB），超过 20MB 暂不支持下载"})
+
+                # 修复：读文件与 base64 编码放线程池执行，避免大文件阻塞事件循环
+                def _read_and_encode() -> str:
+                    with open(filepath, 'rb') as f:
+                        data = f.read()
+                    import base64 as _b64
+                    return _b64.b64encode(data).decode("ascii")
+
+                b64_data = await asyncio.to_thread(_read_and_encode)
+                return jsonify({
+                    "success": True,
+                    "filename": filename,
+                    "size": size,
+                    "b64": b64_data,
+                })
+
+            # 预览：仍按文本读（保留旧行为）；修复：最多读 1MB，超限返回 truncated 标记
             with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
-                content = f.read()
-            return jsonify({"success": True, "content": content})
+                content = f.read(1_000_001)  # 多读一个字符用于判断是否截断
+            truncated = len(content) > 1_000_000
+            if truncated:
+                content = content[:1_000_000]
+            resp = {"success": True, "content": content}
+            if truncated:
+                resp["truncated"] = True
+            return jsonify(resp)
         except Exception as e:
             logger.error(f"[WebUI] 读取文件失败: {e}", exc_info=True)
             return jsonify({"success": False, "error": _safe_error_msg(e)})
@@ -7778,6 +8132,13 @@ class Main(Star):
             logger.error(f"恢复失败: {e}")
 
     async def terminate(self):
+        # 0) 关停接管管理器：取消活跃接管会话协程，超时后也不再触发 AI 唤醒
+        # （修复：此前 terminate 未调 shutdown()，卸载后活跃会话协程不取消、仍可能唤醒）
+        try:
+            await self.takeover_manager.shutdown()
+        except Exception as e:
+            logger.warning(f"[Takeover] 关停接管管理器失败: {_safe_error_msg(e)}")
+
         # 1) 取消所有登记在册的后台任务
         bg_snapshot = list(self._bg_tasks.values())
         for task in bg_snapshot:
@@ -7787,6 +8148,24 @@ class Main(Star):
 
         if self._refresh_task and not self._refresh_task.done():
             self._refresh_task.cancel()
+
+        # 取消常驻预览守护
+        if self._preview_keeper_task and not self._preview_keeper_task.done():
+            self._preview_keeper_task.cancel()
+        # 无限沙箱倒计时任务一并取消
+        if self._py_unlimited_task:
+            self._py_unlimited_task.cancel()
+            self._py_unlimited_task = None
+        # 修复：关闭所有预览查看者（Viewer.closed），SSE preview_gen 的心跳随之退出，
+        # 不再对已断开/失效的连接无限心跳
+        for v in list(self._preview_viewers.values()):
+            try:
+                v.closed = True
+            except Exception:
+                pass
+        self._preview_viewers.clear()
+        # 修复：清空核心强引用，不残留对旧浏览器核心的引用
+        self._preview_last_core = None
 
         # 2) 停止定时命令执行器
         if self.command_executor:
@@ -7976,6 +8355,9 @@ class Main(Star):
         daily_match = re.match(r'每天的(\d{1,2}):(\d{2})', time_str)
         if daily_match:
             hour, minute = int(daily_match.group(1)), int(daily_match.group(2))
+            # 修复：超范围时间（如 每天的25:70）此前 replace(hour=25) 抛未捕获 ValueError，先校验
+            if not (0 <= hour <= 23 and 0 <= minute <= 59):
+                return None
             target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
             if target <= now:
                 target += timedelta(days=1)
@@ -8227,13 +8609,14 @@ class Main(Star):
             # 路径安全检查
             if self.resolve_image_restricted:
                 real_path = os.path.realpath(file)
-                allowed_prefixes = (
-                    os.path.realpath(self.workspace_dir),
-                    os.path.realpath(self.flash_transfer_dir),
-                    os.path.realpath(os.path.join(get_astrbot_data_path(), "temp")),
-                    "/tmp",
-                )
-                if not any(real_path.startswith(p) for p in allowed_prefixes):
+                allowed_prefixes = [os.path.realpath(self.workspace_dir)]
+                # 修复：flash_transfer_dir 可能为 None，realpath(None) 会抛 TypeError，先判空
+                if self.flash_transfer_dir:
+                    allowed_prefixes.append(os.path.realpath(self.flash_transfer_dir))
+                allowed_prefixes.append(os.path.realpath(os.path.join(get_astrbot_data_path(), "temp")))
+                allowed_prefixes.append("/tmp")
+                # 修复：前缀比较加分隔符，避免 /tmp 命中 /tmpxxx 之类前缀碰撞
+                if not any(real_path == p or real_path.startswith(p + os.sep) for p in allowed_prefixes):
                     logger.warning(f"[QZoneTools] 路径拒绝 (安全限制): {real_path}")
                     return None
             try:
@@ -8423,14 +8806,19 @@ class Main(Star):
                     logger.warning(f"[QZoneTools] 说说图片链接被 SSRF 拦截: {_reason}")
                     return None
                 async with aiohttp.ClientSession() as sess:
-                    async with sess.get(ref, timeout=30) as resp:
+                    # 修复：allow_redirects=False（302 可绕过上方 SSRF 校验），
+                    # 并用 iter_chunked 边下边计数，超 15MB 立即中止
+                    # （对齐同文件 _download_to_file 的防绕过写法）
+                    async with sess.get(ref, timeout=30, allow_redirects=False) as resp:
                         if resp.status != 200:
                             return None
-                        data = await resp.read()
-                        if len(data) > 15 * 1024 * 1024:  # 单张 15MB 上限
-                            logger.warning("[QZoneTools] 发说说图片过大已跳过")
-                            return None
-                        return data
+                        data = bytearray()
+                        async for chunk in resp.content.iter_chunked(65536):
+                            data.extend(chunk)
+                            if len(data) > 15 * 1024 * 1024:  # 单张 15MB 上限
+                                logger.warning("[QZoneTools] 发说说图片过大已跳过")
+                                return None
+                        return bytes(data)
             # 本地文件：先尝试受限解析，再回退到已解析的绝对路径
             real = self._safe_resolve_path(ref)
             if not real:
@@ -9679,10 +10067,23 @@ class Main(Star):
             return {"status": "error", "message": "工作区功能未启用，请在配置中开启"}
         if not code or not code.strip():
             return {"status": "error", "message": "请提供要执行的代码"}
-        # 检查禁止模式（AST + 正则）
-        banned = self._check_banned_patterns(code)
-        if banned:
-            return {"status": "error", "message": f"代码包含禁止的内容: {banned}"}
+        # Py 无限沙箱（py_sandbox_unlimited，默认关闭）：开启后跳过 AST/正则
+        # 禁令与资源限制，仅保留超时强杀。语义上等同把容器内 root 权限交给
+        # AI 生成的代码，务必仅在完全受信任的环境临时开启。
+        py_unlimited = bool(self.config.get("py_sandbox_unlimited", False))
+        if py_unlimited:
+            # 懒武装：任何路径（如 AstrBot 配置页）开启但缺倒计时时，从此刻起算 30 分钟
+            if not self._py_unlimited_until:
+                self._py_unlimited_enable()
+            # 到期自动关闭：过期则回落受限模式执行
+            if time.time() >= self._py_unlimited_until:
+                self._py_unlimited_disable(reason="30 分钟时限到，自动关闭")
+                py_unlimited = False
+        if not py_unlimited:
+            # 检查禁止模式（AST + 正则）
+            banned = self._check_banned_patterns(code)
+            if banned:
+                return {"status": "error", "message": f"代码包含禁止的内容: {banned}"}
 
         import tempfile
 
@@ -9693,7 +10094,7 @@ class Main(Star):
         if not os.path.exists(font_path):
             await self._ensure_font(font_dir, font_path)
 
-        # 注意：不再向用户脚本注入 `import os as _os`（曾导致沙箱可被绕过）
+        # 注意：不再向用户脚本注入 `import os as _os` / `import os as __os__`（曾导致沙箱可被绕过）
         font_config_code = ''
         if os.path.exists(font_path):
             font_config_code = (
@@ -9713,16 +10114,18 @@ class Main(Star):
             )
 
         # 用户代码包进函数体，避免污染全局命名空间
+        # 修复：不再向脚本注入 `import os as __os__`——用户代码可借 __os__
+        # 绕过 AST 的 os 导入禁令直接操作文件系统（__os__.remove/symlink 等，
+        # banned_attrs 仅拦 .system/.popen，挡不住文件操作类调用）。
+        # 核实：工作目录已由宿主侧 _run_python_async 的 cwd=self.workspace_dir
+        # 保证，脚本内 os.chdir 属冗余注入，故连同 __setup__ 一并删除；
+        # 仅保留向用户承诺的 workspace_path 变量（字符串，无危险能力）。
         script_content = (
             "import sys\n"
             "\n"
-            "# 设置工作区路径（同时暴露 workspace_path 变量，工具描述已承诺）\n"
-            "import os as __os__\n"
+            "# 暴露 workspace_path 变量（工具描述已承诺）；\n"
+            "# 工作目录由宿主侧子进程 cwd 参数保证，脚本内不再 chdir\n"
             "workspace_path = r'" + self.workspace_dir + "'\n"
-            "def __setup__():\n"
-            "    __os__.chdir(workspace_path)\n"
-            "__setup__()\n"
-            "del __setup__\n"
             + font_config_code +
             "\n# ===== 用户代码 =====\n"
             "def __user_code__():\n"
@@ -9742,7 +10145,13 @@ class Main(Star):
                 f.write(script_content)
                 script_path = f.name
 
-            rc, stdout, stderr = await self._run_python_async(script_path, timeout=30)
+            if py_unlimited:
+                # 无限沙箱：无 rlimit / 无 env 白名单，超时放宽到 120s（仍强杀）
+                rc, stdout, stderr = await self._run_python_unlimited_async(
+                    script_path, timeout=120)
+                stdout = f"[无限沙箱模式]\n{stdout}"
+            else:
+                rc, stdout, stderr = await self._run_python_async(script_path, timeout=30)
 
             output = stdout
             if stderr:
@@ -9845,6 +10254,42 @@ class Main(Star):
             logger.info(f"[qzone_tools] 字体下载完成: {font_path}")
         except Exception as e:
             logger.warning(f"[qzone_tools] 字体下载失败: {_safe_error_msg(e)}")
+
+    async def _run_python_unlimited_async(self, script_path: str, timeout: int = 120):
+        """无限沙箱执行器（py_sandbox_unlimited=true 时使用）。
+
+        与受限版 _run_python_async 的区别：
+        - 不设 rlimit（CPU/文件大小/进程数/地址空间全部放开）
+        - 不做 env 白名单（继承宿主进程环境变量）
+        - 保留超时强杀与工作区 cwd，防止代码挂死机器人
+        返回 (returncode, stdout, stderr)；超时返回 rc=124。
+        """
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-I", "-B", script_path,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=self.workspace_dir,
+            env=None,  # 继承宿主环境（无限模式语义）
+        )
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(
+                proc.communicate(), timeout=timeout
+            )
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5)
+            except Exception:
+                pass
+            return 124, "", f"执行超时（{timeout}s，已强杀）"
+        return (
+            proc.returncode,
+            stdout_b.decode("utf-8", errors="replace"),
+            stderr_b.decode("utf-8", errors="replace"),
+        )
 
     async def _run_python_async(self, script_path: str, timeout: int = 30):
         """异步执行 Python 脚本，带资源限制。返回 (returncode, stdout, stderr)。"""
@@ -10020,6 +10465,14 @@ class Main(Star):
             image_exts = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp'}
             if as_image and ext in image_exts:
                 # 图片转 base64 发送（NapCat CQ 码不支持本地绝对路径）
+                # 修复：读前先查大小上限（对齐 read_image_tool 的 4MB），避免无上限全量读入内存
+                img_size = os.path.getsize(filepath)
+                if img_size > self.MAX_READ_IMAGE_BYTES:
+                    return {
+                        "status": "error",
+                        "message": f"图片过大（{img_size/1024/1024:.1f}MB，上限 "
+                                   f"{self.MAX_READ_IMAGE_BYTES//1024//1024}MB），无法以图片方式发送，可改用文件方式。",
+                    }
                 with open(filepath, 'rb') as f:
                     img_b64 = _b64.b64encode(f.read()).decode('utf-8')
                 msg = f'[CQ:image,file=base64://{img_b64}]'
@@ -10039,6 +10492,14 @@ class Main(Star):
                     return {"status": "success", "message": f"✅ 已发送文件 {filename} 到 {target_id}"}
                 except Exception:
                     # 如果原生文件发送失败（如路径不可达），尝试 base64 方式
+                    # 修复：同样先查大小上限，避免无上限全量读入内存
+                    file_size = os.path.getsize(filepath)
+                    if file_size > self.MAX_READ_IMAGE_BYTES:
+                        return {
+                            "status": "error",
+                            "message": f"文件过大（{file_size/1024/1024:.1f}MB，上限 "
+                                       f"{self.MAX_READ_IMAGE_BYTES//1024//1024}MB），base64 方式无法发送。",
+                        }
                     with open(filepath, 'rb') as f:
                         file_b64 = _b64.b64encode(f.read()).decode('utf-8')
                     file_ext = ext.lstrip('.')
@@ -10046,7 +10507,12 @@ class Main(Star):
                                 'txt': 'text/plain', 'json': 'application/json',
                                 'csv': 'text/csv', 'xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}
                     mime = mime_map.get(file_ext, 'application/octet-stream')
-                    msg = f'[CQ:file,file=base64://{file_b64},file_name={filename}]'
+                    # 修复：filename 按 CQ 码转义（本文件无既有转义实现，采用 OneBot 标准
+                    # 转义），防止文件名含 ] , 时破坏 CQ 码结构被注入
+                    safe_name = (filename.replace("[", "&#91;")
+                                         .replace("]", "&#93;")
+                                         .replace(",", "&#44;"))
+                    msg = f'[CQ:file,file=base64://{file_b64},file_name={safe_name}]'
                     if chat_type == "group":
                         await self._call(client, 'send_group_msg', group_id=int(target_id), message=msg)
                     else:
@@ -10934,7 +11400,12 @@ class Main(Star):
                 file_info = await self._call(client, 'get_file', file_id=element_id)
                 if file_info and file_info.get('file'):
                     file_path = file_info['file']
-                    file_name = file_info.get('file_name', os.path.basename(file_path))
+                    # 修复：文件名净化后再拼接保存，防止 ".."/绝对路径穿越写出到工作区外
+                    # （对齐 download_fileset_tool 的既有净化写法）
+                    raw_name = str(file_info.get('file_name', '') or os.path.basename(file_path))
+                    file_name = os.path.basename(raw_name.replace("\\", "/"))
+                    if not file_name or file_name in (".", ".."):
+                        return {"status": "error", "message": "❌ 文件名无效，已取消保存到工作区"}
                     # 复制文件到工作区
                     import shutil
                     dest_path = os.path.join(self.workspace_dir, file_name)

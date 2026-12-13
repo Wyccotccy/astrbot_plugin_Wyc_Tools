@@ -85,6 +85,10 @@ def convert_image_format(
         return str(output_path.resolve())
     else:
         output_path = input_path.with_suffix(target_ext)
+        if output_path == input_path:
+            # 原图已是目标格式：输出路径与输入相同，直接返回原路径，
+            # 跳过无谓的原地重编码（overwrite=False 本意是保留原文件）
+            return str(input_path.resolve())
         img.save(str(output_path), format=pillow_format, quality=quality)
         return str(output_path.resolve())
 

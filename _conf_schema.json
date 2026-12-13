@@ -1028,5 +1028,11 @@
     "type": "list",
     "default": [],
     "hint": "留空表示任意已登录的 WebUI 用户都可操作（与插件其他页签一致）。填写后仅白名单内的用户名可保存/删除/试运行自定义工具。"
+  },
+  "py_sandbox_unlimited": {
+    "description": "Py 无限沙箱（危险）：关闭 run_python_code 工具的全部安全限制",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后 AI 生成的代码可 import os/subprocess、原生联网、无 CPU/内存/文件大小限制，继承宿主环境变量，等同交出容器 root 权限。单次最长开启 30 分钟，到期自动关闭（倒计时落盘，重启不重置）。仅保留 120 秒单次执行超时。仅建议调试时临时开启，用完即关。"
   }
 }

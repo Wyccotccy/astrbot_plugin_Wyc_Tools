@@ -43,15 +43,31 @@ class FavoriteManager:
                     self._favorites = {}
         except json.JSONDecodeError as e:
             logger.error(f"favorite.json 解析失败: {e}")
+            # 损坏文件先改名留底（已存在同名留底则不再覆盖），
+            # 否则下次写入会直接覆盖原始数据，无法追溯
+            try:
+                bak_path = self.file_path.with_name(
+                    self.file_path.name + ".bak-corrupt"
+                )
+                if self.file_path.exists() and not bak_path.exists():
+                    os.replace(str(self.file_path), str(bak_path))
+                    logger.warning(f"损坏的收藏数据已留底: {bak_path}")
+            except Exception:
+                pass
             self._favorites = {}
         except Exception as e:
             logger.exception(f"读取 favorite.json 失败: {e}")
             self._favorites = {}
 
-    def _save(self) -> None:
-        """持久化当前收藏数据（原子写：先写临时文件再替换，避免并发写损坏）"""
-        self.file_path.parent.mkdir(parents=True, exist_ok=True)
+    def _save(self) -> bool:
+        """持久化当前收藏数据（原子写：先写临时文件再替换，避免并发写损坏）。
+
+        :return: 是否写入成功。失败时调用方应回滚内存变更，
+                 避免「假成功」（内存有、磁盘没有，重启即丢）。
+        """
+        tmp_path = None
         try:
+            self.file_path.parent.mkdir(parents=True, exist_ok=True)
             tmp_path = self.file_path.with_suffix(self.file_path.suffix + ".tmp")
             with tmp_path.open("w", encoding="utf-8") as f:
                 json.dump(
@@ -63,13 +79,15 @@ class FavoriteManager:
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(str(tmp_path), str(self.file_path))
+            return True
         except Exception as e:
             logger.exception(f"写入 favorite.json 失败: {e}")
             try:
-                if tmp_path.exists():
+                if tmp_path is not None and tmp_path.exists():
                     tmp_path.unlink()
             except Exception:
                 pass
+            return False
 
     # ─────────────────────────────
     # 查询接口（只读）
@@ -103,8 +121,12 @@ class FavoriteManager:
         if name in self._favorites:
             return False
 
+        # 操作前浅拷贝备份：写盘失败时回滚内存，避免假成功（重启丢数据）
+        backup = dict(self._favorites)
         self._favorites[name] = url
-        self._save()
+        if not self._save():
+            self._favorites = backup
+            return False
         return True
 
     def remove(self, name: str) -> bool:
@@ -116,8 +138,12 @@ class FavoriteManager:
         if name not in self._favorites:
             return False
 
+        # 操作前浅拷贝备份：写盘失败时回滚内存，避免假成功（重启丢数据）
+        backup = dict(self._favorites)
         del self._favorites[name]
-        self._save()
+        if not self._save():
+            self._favorites = backup
+            return False
         return True
 
     def clear(self) -> bool:
@@ -129,6 +155,10 @@ class FavoriteManager:
         if not self._favorites:
             return False
 
+        # 操作前浅拷贝备份：写盘失败时回滚内存，避免假成功（重启丢数据）
+        backup = dict(self._favorites)
         self._favorites.clear()
-        self._save()
+        if not self._save():
+            self._favorites = backup
+            return False
         return True

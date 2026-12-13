@@ -107,6 +107,10 @@ class TakeoverSession:
     # 内存快照提供者：由外部注入（supervisor.memory_snapshot），
     # 让 SSE 每秒推送的状态里带上内存数据，WebUI 进度条即可实时刷新。
     memory_provider: Callable[[], dict] | None = None
+    # 内存快照 2 秒节流缓存（多 SSE 订阅者共享）：避免每个观众每 0.5s 刷一次
+    # 状态时都触发 memory_snapshot 的全量 process_iter 进程扫描
+    _mem_cache_ts: float = 0.0
+    _mem_cache: dict | None = None
 
     # 结束回调：非阻塞模式下，由它负责把 AI 唤醒并交回截图
     on_finished: Callable[["TakeoverSession"], Awaitable[None]] | None = None
@@ -154,10 +158,18 @@ class TakeoverSession:
             "ts": time.time(),
         }
         if self.memory_provider is not None:
-            try:
-                payload["memory"] = self.memory_provider()
-            except Exception as e:
-                logger.debug(f"[Takeover] 内存快照注入失败: {e}")
+            # 2 秒节流：节流窗口内复用上次快照（浅拷贝出一份，避免多个
+            # payload 共享同一可变 dict）；失败时清空缓存，维持原
+            # 「失败则不带 memory 字段」的行为
+            if time.time() - self._mem_cache_ts >= 2.0:
+                try:
+                    self._mem_cache = self.memory_provider()
+                    self._mem_cache_ts = time.time()
+                except Exception as e:
+                    logger.debug(f"[Takeover] 内存快照注入失败: {e}")
+                    self._mem_cache = None
+            if self._mem_cache is not None:
+                payload["memory"] = dict(self._mem_cache)
         return payload
 
     async def notify_state(self) -> None:
@@ -214,8 +226,6 @@ class TakeoverSession:
         if not self.browser_call:
             return {"ok": False, "error": "浏览器句柄不可用"}
 
-        self.touch()
-
         try:
             if action == "mouse":
                 await self._apply_mouse(data)
@@ -232,6 +242,9 @@ class TakeoverSession:
             return {"ok": False, "error": str(e)[:200]}
 
         self.action_count += 1
+        # 注入成功才算有效动作，此时才重置空闲计时（touch 原先放在校验/注入前，
+        # 异常动作也能续命空闲计时，导致空闲超时永不触发）
+        self.touch()
         return {"ok": True}
 
     def _denorm(self, x: float, y: float) -> tuple[int, int]:
@@ -339,9 +352,11 @@ class TakeoverManager:
         :param self_id:     机器人自身 id。
         :param on_finished: 会话结束时的回调，用于把 AI 唤醒并交回截图。
         """
+        old_sess: TakeoverSession | None = None
         async with self._lock:
             if self.session and not self.session.finished.is_set():
-                self.session.finish(REASON_ABORTED)
+                old_sess = self.session
+                old_sess.finish(REASON_ABORTED)
                 await self._stop_screencast()
 
             try:
@@ -364,6 +379,9 @@ class TakeoverManager:
                 group_id=str(group_id or ""),
                 self_id=str(self_id or ""),
                 on_finished=on_finished,
+                # 把管理器上的内存快照提供者传给会话（main.py 注入在
+                # takeover_manager.memory_provider），SSE 状态推送才有内存数据
+                memory_provider=getattr(self, "memory_provider", None),
             )
             self.session = sess
             logger.info(
@@ -372,7 +390,15 @@ class TakeoverManager:
             )
             self._monitor_task = asyncio.create_task(self._monitor(sess))
             self._screencast_task = asyncio.create_task(self._screencast(sess))
-            return sess
+
+        # 锁外补触发旧会话的结束回调：finish() 只置位结束事件、不执行回调，
+        # 漏发会让旧会话的 on_finished（唤醒 AI）永久丢失——后续 end() 因
+        # finished 已置位直接 return，再也没人补发。_fire_finished 有
+        # notified 标志做幂等保护，重复调用安全；与 end() 一致放在锁外，
+        # 避免回调耗时（截图 + 唤醒 AI）堵住管理锁。
+        if old_sess is not None:
+            await self._fire_finished(old_sess)
+        return sess
 
     async def end(self, reason: str, session: TakeoverSession | None = None) -> None:
         """
@@ -483,21 +509,26 @@ class TakeoverManager:
                 logger.error(f"[Takeover] 轮询截图也失败: {e2}", exc_info=True)
 
     async def _screencast_cdp(self, sess: TakeoverSession) -> None:
-        """CDP 变化驱动投屏。"""
+        """CDP 变化驱动投屏（多订阅者：跟随当前标签页）。"""
         if not sess.browser_call:
             return
-        session_id = await sess.browser_call("start_screencast", **{
-            "on_frame": lambda data, size: sess.offer_frame(data, size),
-        })
+        cb = lambda data, size: sess.offer_frame(data, size)
+        await sess.browser_call("subscribe_cast", on_frame=cb)
         try:
             while not sess.finished.is_set():
                 await asyncio.sleep(0.5)
         finally:
-            try:
-                await sess.browser_call("stop_screencast")
-            except Exception:
-                pass
-            _ = session_id
+            # 清理前先核实 supervisor 当前 browser 引用（经 memory_provider
+            # 绑定方法的 __self__ 取得，main.py 注入的是 supervisor.memory_snapshot）：
+            # browser_call 走 supervisor.call，浏览器已死（browser 为 None）时
+            # 它会自动拉起一个新浏览器，只为向旧 BrowserCore 对象退订一个回调，
+            # 纯属浪费；订阅回调挂在旧实例上，旧对象消亡即随之失效，直接跳过。
+            sup = getattr(getattr(self, "memory_provider", None), "__self__", None)
+            if sup is None or getattr(sup, "browser", None) is not None:
+                try:
+                    await sess.browser_call("unsubscribe_cast", on_frame=cb)
+                except Exception:
+                    pass
 
     async def _screencast_poll(self, sess: TakeoverSession) -> None:
         """回退方案：定时截图。"""
@@ -571,5 +602,9 @@ class TakeoverManager:
         if self._monitor_task and not self._monitor_task.done():
             self._monitor_task.cancel()
         await self._stop_screencast()
-        if self.session and not self.session.finished.is_set():
-            self.session.finish(REASON_ABORTED)
+        sess = self.session
+        if sess and not sess.finished.is_set():
+            sess.finish(REASON_ABORTED)
+            # 卸载清理同样补触发结束回调（finish 不发回调，_fire_finished 幂等），
+            # 避免 on_finished（唤醒 AI）在此路径上永久丢失
+            await self._fire_finished(sess)

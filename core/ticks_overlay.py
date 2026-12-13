@@ -1,5 +1,6 @@
 import hashlib
-import shutil
+import os
+import uuid
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
@@ -25,7 +26,10 @@ class TickOverlay:
     def __init__(self, data_dir: Path, resource_dir: Path, config: dict = None):
         self.cache_dir = data_dir / "overlay_cache"
         self.font_path = resource_dir / "kaiti_GB2312.ttf"
-        self.scale_path = resource_dir / "ticks_overlay.png"
+        # 刻度底图放数据目录缓存（与 action_overlay 同一 overlay_cache），
+        # 不再写进插件包体 resource 目录：只读部署下原路径会直接
+        # PermissionError；放数据目录后损坏/丢失也随时可重建
+        self.scale_path = self.cache_dir / "ticks_overlay.png"
         self.config = config or {}
 
         # 图片输出格式
@@ -94,9 +98,14 @@ class TickOverlay:
                 fill=self.FONT_COLOR,
             )
 
-        # 保存
+        # 保存：先写唯一临时文件再 os.replace 原子落盘，避免中断/并发
+        # 留下半截底图（损坏文件 exists=True 会被误认为可用且永不自愈）
         self.scale_path.parent.mkdir(parents=True, exist_ok=True)
-        img.save(str(self.scale_path), format="PNG")
+        tmp_path = self.scale_path.with_name(
+            f"{self.scale_path.name}.{uuid.uuid4().hex[:8]}.tmp"
+        )
+        img.save(str(tmp_path), format="PNG")
+        os.replace(str(tmp_path), str(self.scale_path))
 
     # ------------------------------------------------------------------
     # 叠加刻度并返回缓存文件路径
@@ -120,34 +129,69 @@ class TickOverlay:
         if cached_file.exists():
             return str(cached_file.resolve())
 
-        # 4. 合成
+        # 4. 合成（底图打开失败时删除并重建一次再报错：
+        #    损坏的旧底图不能永久卡死本功能）
         background = Image.open(background_path).convert("RGBA")
-        overlay = Image.open(self.scale_path).convert("RGBA")
+        try:
+            overlay = Image.open(self.scale_path).convert("RGBA")
+        except Exception:
+            try:
+                os.remove(str(self.scale_path))
+            except OSError:
+                pass
+            self.create_overlay()
+            overlay = Image.open(self.scale_path).convert("RGBA")
 
         combined = Image.new("RGBA", background.size)
         combined.paste(background, (0, 0))
         combined.paste(overlay, (0, 0), overlay)
 
-        # 5. 保存到缓存（根据目标格式转换）
+        # 5. 保存到缓存（根据目标格式转换）。
+        # 先写唯一临时文件再 os.replace 原子替换：并发合成同一背景图时，
+        # 直接写 cached_file 会互相踩踏/读到半张图（TOCTOU）
         pw_fmt = _FORMAT_MAP.get(self.image_format, "PNG")
+        tmp_file = cached_file.with_name(
+            f"{cached_file.name}.{uuid.uuid4().hex[:8]}.tmp"
+        )
         if pw_fmt == "JPEG":
             # JPEG 不支持透明，转 RGB
             bg = Image.new("RGB", combined.size, (255, 255, 255))
             bg.paste(combined, mask=combined.split()[3])
-            bg.save(str(cached_file), format=pw_fmt, quality=80)
+            bg.save(str(tmp_file), format=pw_fmt, quality=80)
         else:
-            combined.save(str(cached_file), format=pw_fmt)
+            combined.save(str(tmp_file), format=pw_fmt)
+        os.replace(str(tmp_file), str(cached_file))
 
         # 6. 返回绝对路径
         return str(cached_file.resolve())
 
     def clear_cache(self):
         """
-        清空 overlay_cache 下所有缓存文件并重建空目录。
+        只清理本组件生成的缓存文件，不删目录、不碰其他组件的文件。
+
+        overlay_cache 是与 action_overlay 共享的目录，原来 rmtree 整个目录
+        会连带删光对方的缓存。这里只删：
+        - 本组件的合成图（32 位 md5 文件名 + 图片扩展名）
+        - 本组件的刻度底图及其临时文件（ticks_overlay.png / *.tmp）
         """
-        if self.cache_dir.exists():
+        if not self.cache_dir.exists():
+            return
+        hexdigits = set("0123456789abcdef")
+        for p in self.cache_dir.iterdir():
             try:
-                shutil.rmtree(self.cache_dir, ignore_errors=True)
-            except Exception:
+                if not p.is_file():
+                    continue
+                stem = p.stem
+                is_composite = (
+                    p.suffix in (".png", ".jpg", ".webp")
+                    and len(stem) == 32
+                    and all(c in hexdigits for c in stem)
+                )
+                is_base = p.name == "ticks_overlay.png" or (
+                    p.name.startswith("ticks_overlay.png.")
+                    and p.name.endswith(".tmp")
+                )
+                if is_composite or is_base:
+                    p.unlink()
+            except OSError:
                 pass
-        self.cache_dir.mkdir(parents=True, exist_ok=True)

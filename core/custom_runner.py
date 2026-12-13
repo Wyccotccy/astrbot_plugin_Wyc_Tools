@@ -285,7 +285,43 @@ def filter_args(fn, args):
 
 # ==================== 结果归一化 ====================
 
-def normalize_result(res, max_chars):
+# screenshot / images 只接受这些图片扩展名（且必须在工作区内）
+_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
+
+
+def _warn(msg):
+    """子进程只依赖标准库、无 astrbot logger，日志统一走 stderr（宿主收集）。"""
+    _real_print(msg, file=_sys.stderr)
+
+
+def _valid_image_path(path, workspace):
+    """校验回传宿主的图片路径（screenshot / wyc.image 注入共用同一规则）。
+
+    规则：字符串、非 data:/base64、长度受限、真实存在、扩展名在白名单内、
+    且必须位于工作区内（realpath + commonpath，防符号链接逃逸）。
+    没有工作区信息时退化为只接受相对路径（绝对路径一律拒绝）。
+    """
+    if not isinstance(path, str) or not path:
+        return False
+    if path.startswith("data:") or len(path) > 4096:
+        return False
+    if not _os.path.isfile(path):
+        return False
+    ext = _os.path.splitext(path)[1].lower()
+    if ext not in _IMAGE_EXTS:
+        return False
+    ws = (workspace or "").strip()
+    if ws:
+        try:
+            real = _os.path.realpath(path)
+            ws_real = _os.path.realpath(ws)
+            return _os.path.commonpath([real, ws_real]) == ws_real
+        except Exception:
+            return False
+    return not _os.path.isabs(path)
+
+
+def normalize_result(res, max_chars, workspace=""):
     """把用户函数返回值统一成协议结果。
 
     约定（与工具描述一致）：
@@ -318,19 +354,27 @@ def normalize_result(res, max_chars):
     if isinstance(msg, str) and max_chars and len(msg) > max_chars:
         out["message"] = msg[:max_chars] + f"\n…（已截断，共 {len(msg)} 字符）"
 
-    # screenshot 只接受**文件路径**，拒绝 data: / base64（§27.2 的硬教训）
+    # screenshot 只接受**工作区内的图片文件路径**，拒绝 data: / base64
+    # （§27.2 的硬教训）；工作区外绝对路径 / 非图片扩展名一律丢弃
     shot = out.get("screenshot")
-    if shot is not None:
-        if not isinstance(shot, str) or shot.startswith("data:") or len(shot) > 4096:
-            out.pop("screenshot", None)
-            out["status"] = out.get("status") or "success"
-            note = "\n（screenshot 字段被忽略：只接受工作区内的图片文件路径）"
-            if isinstance(out.get("message"), str):
-                out["message"] += note
-        elif not _os.path.isfile(shot):
-            out.pop("screenshot", None)
-            if isinstance(out.get("message"), str):
-                out["message"] += f"\n（screenshot 路径不存在，已忽略：{shot}）"
+    if shot is not None and not _valid_image_path(shot, workspace):
+        out.pop("screenshot", None)
+        out["status"] = out.get("status") or "success"
+        note = "\n（screenshot 字段被忽略：只接受工作区内的图片文件路径）"
+        if isinstance(out.get("message"), str):
+            out["message"] += note
+        _warn(f"[normalize_result] screenshot 未通过校验，已丢弃: {shot!r}")
+
+    # 用户 dict 里自带的 images 列表同样过校验，防止绕过路径白名单
+    imgs = out.get("images")
+    if isinstance(imgs, list):
+        cleaned = []
+        for p in imgs:
+            if _valid_image_path(p, workspace):
+                cleaned.append(p)
+            else:
+                _warn(f"[normalize_result] images 项未通过校验，已丢弃: {p!r}")
+        out["images"] = cleaned
 
     out["protocol"] = PROTOCOL_VERSION
     return out
@@ -480,16 +524,25 @@ def do_run(req):
         _real_print(tb, file=_sys.stderr)
         fail(f"执行失败：{e.__class__.__name__}: {e}")
 
-    out = normalize_result(res, max_chars)
+    ws = req.get("workspace") if isinstance(req.get("workspace"), str) else ""
+    out = normalize_result(res, max_chars, workspace=ws)
 
-    # 用户通过 wyc.image() 声明的图片
+    # 用户通过 wyc.image() 声明的图片：注入前过与 screenshot 相同的校验
+    # （工作区内 + 图片扩展名），非法项丢弃并记 stderr 警告，
+    # 防止把工作区外的绝对路径回传宿主
     try:
         helper = g.get("wyc")
         imgs = helper.images() if helper is not None else []
-        if imgs and not out.get("screenshot"):
-            out["screenshot"] = imgs[0]
-        if len(imgs) > 1:
-            out["images"] = imgs
+        valid_imgs = []
+        for p in imgs:
+            if _valid_image_path(p, ws):
+                valid_imgs.append(p)
+            else:
+                _warn(f"[wyc.image] 路径未通过校验，已忽略: {p}")
+        if valid_imgs and not out.get("screenshot"):
+            out["screenshot"] = valid_imgs[0]
+        if len(valid_imgs) > 1:
+            out["images"] = valid_imgs
     except Exception:
         pass
 

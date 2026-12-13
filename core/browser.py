@@ -191,14 +191,28 @@ class BrowserCore:
         # ===== 核心防护 =====
         self._op_lock = asyncio.Lock()
 
-        # ===== 接管投屏 =====
-        self._screencast_client = None
-        self._screencast_frames = 0
+        # ===== 投屏（多订阅者，跟随当前标签页）=====
+        self._cast_running = False
+        self._cast_task: asyncio.Task | None = None
+        self._cast_subs: set = set()      # 帧回调集合，签名 (jpeg_bytes, (w,h)|None)
+        self._cast_client = None          # 当前页的 CDP 会话
+        self._cast_page = None            # 当前投屏的页
+        self._cast_quality: int | None = None   # start_screencast 透传的质量覆盖
+        self._cast_max_width: int | None = None # start_screencast 透传的宽度覆盖
+        self._cast_lock = asyncio.Lock()  # 订阅/停止状态转换互斥（_cast_loop 内不得取，防死锁）
         self._touch_client = None
+        self._bg_tasks: set = set()       # 后台任务强引用，防 fire-and-forget 被 GC
 
     # ======================================================
     # 通用兜底工具
     # ======================================================
+
+    def _spawn(self, coro) -> asyncio.Task:
+        """创建后台任务并持有强引用（裸 ensure_future 的任务可能被垃圾回收）。"""
+        task = asyncio.ensure_future(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
 
     async def _safe_await(self, coro_factory, retries: int = 2) -> T:  # type: ignore
         """
@@ -258,7 +272,11 @@ class BrowserCore:
             pass
 
         if page in self.all_pages:
+            idx = self.all_pages.index(page)
             self.all_pages.remove(page)
+            # 被删页在当前页左侧时，当前索引随左移，避免静默切走当前页
+            if self.current_index is not None and idx < self.current_index:
+                self.current_index -= 1
 
         if not self.all_pages:
             await self._ensure_page()
@@ -319,6 +337,15 @@ class BrowserCore:
                         pass
                 await self._restore_cookies()
 
+                # 弹窗/链接新开标签页统一纳入管理并跟随为当前页
+                try:
+                    self.context.on(
+                        "page",
+                        lambda p: self._spawn(self._on_new_page(p)),
+                    )
+                except Exception as e:
+                    logger.debug(f"[Browser] 注册新标签页监听失败: {e}")
+
                 self.all_pages = list(self.context.pages)
                 if self.all_pages:
                     self.current_index = 0
@@ -349,13 +376,20 @@ class BrowserCore:
             if stealth_on:
                 # UA：读取内核真实 UA 并抹去 Headless 字样，保证版本号与内核精确匹配
                 stealth_ua = ""
+                tmp_ctx = None
                 try:
                     tmp_ctx = await self.browser.new_context()
                     tmp_page = await tmp_ctx.new_page()
                     stealth_ua = await tmp_page.evaluate("navigator.userAgent")
-                    await tmp_ctx.close()
                 except Exception:
                     stealth_ua = ""
+                finally:
+                    # 临时 context 异常路径也要关闭，避免泄漏
+                    if tmp_ctx is not None:
+                        try:
+                            await tmp_ctx.close()
+                        except Exception:
+                            pass
                 if not stealth_ua:
                     stealth_ua = (
                         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -384,6 +418,15 @@ class BrowserCore:
                     await self.context.add_init_script(script)
                 except Exception:
                     pass
+
+            # 弹窗/链接新开标签页统一纳入管理并跟随为当前页（投屏才能跟上）
+            try:
+                self.context.on(
+                    "page",
+                    lambda p: self._spawn(self._on_new_page(p)),
+                )
+            except Exception as e:
+                logger.debug(f"[Browser] 注册新标签页监听失败: {e}")
             await self._restore_cookies()
 
             await self._ensure_page()
@@ -410,6 +453,16 @@ class BrowserCore:
             # 保存 cookies（local_cdp 下仅尽力保存，不影响断连）
             try:
                 await self.save_cookies()
+            except Exception:
+                pass
+
+            # 补清理投屏与触摸 CDP 会话（此前 terminate 不清理，会话泄漏）
+            try:
+                await self.stop_screencast()
+            except Exception:
+                pass
+            try:
+                await self.release_touch()
             except Exception:
                 pass
 
@@ -493,23 +546,26 @@ class BrowserCore:
         return result or None
 
     def _get_launch_options(self, engine: str) -> dict[str, Any]:
-        args = [
-            "--mute-audio",
-            "--disable-dev-shm-usage",
-            "--disable-background-networking",
-            "--disable-background-timer-throttling",
-            "--disable-renderer-backgrounding",
-            "--disable-extensions",
-            # 隐藏自动化标志（navigator.webdriver）+ 正常语言
-            "--disable-blink-features=AutomationControlled",
-            "--lang=zh-CN",
-        ]
+        opts: dict[str, Any] = {}
 
-        # 容器内以 root 运行必须关闭 Chromium 沙箱，否则可能启动失败
-        if engine == "chromium" and hasattr(os, "geteuid") and os.geteuid() == 0:
-            args += ["--no-sandbox", "--disable-setuid-sandbox"]
-
-        opts: dict[str, Any] = {"args": args}
+        if engine == "chromium":
+            # 以下旗标仅 Chromium 认识；webkit / firefox 传了会直接启动失败
+            # （webkit: Cannot parse arguments: Unknown option）。
+            args = [
+                "--mute-audio",
+                "--disable-dev-shm-usage",
+                "--disable-background-networking",
+                "--disable-background-timer-throttling",
+                "--disable-renderer-backgrounding",
+                "--disable-extensions",
+                # 隐藏自动化标志（navigator.webdriver）+ 正常语言
+                "--disable-blink-features=AutomationControlled",
+                "--lang=zh-CN",
+            ]
+            # 容器内以 root 运行必须关闭 Chromium 沙箱，否则可能启动失败
+            if hasattr(os, "geteuid") and os.geteuid() == 0:
+                args += ["--no-sandbox", "--disable-setuid-sandbox"]
+            opts["args"] = args
 
         if engine == "firefox":
             opts["firefox_user_prefs"] = {
@@ -710,6 +766,37 @@ class BrowserCore:
     # 内部保障
     # ======================================================
 
+    def _register_page(self, page) -> None:
+        """统一登记新页：去重 append + 注册关闭监听（防重复登记与死页残留）。"""
+        if page not in self.all_pages:
+            self.all_pages.append(page)
+        # 用户手动关闭标签页时同步摘除，避免 all_pages 残留死页
+        page.on("close", self._on_page_closed)
+
+    def _on_page_closed(self, page) -> None:
+        """close 回调：摘除死页并修正当前索引/当前页（全程兜底不抛错）。"""
+        try:
+            if page not in self.all_pages:
+                return
+            idx = self.all_pages.index(page)
+            self.all_pages.remove(page)
+            # 被删页在当前页左侧时索引随左移，再钳制（与 _discard_page 一致）
+            if self.current_index is not None and idx < self.current_index:
+                self.current_index -= 1
+            if self.page is page:
+                # 当前页被手关：切到存活页最后一个，避免 self.page 指向死页
+                if self.all_pages:
+                    self.current_index = len(self.all_pages) - 1
+                    self.page = self.all_pages[-1]
+                else:
+                    self.current_index = None
+                    self.page = None
+            elif self.all_pages:
+                self.current_index = max(0, min(self.current_index or 0,
+                                                len(self.all_pages) - 1))
+        except Exception:
+            pass
+
     def _require_context(self) -> BrowserContext:
         if self._terminated:
             raise RuntimeError("BrowserManager 已终止")
@@ -725,7 +812,8 @@ class BrowserCore:
             page = await context.new_page()
             await self._setup_render_mode_route(page)
             await self._safe_await(lambda: page.goto(self.config["default_url"]))
-            self.all_pages.append(page)
+            # goto 是长 await，期间 context.on("page") 可能已登记同一页，去重后再入列
+            self._register_page(page)
             self.current_index = 0
             self.page = page
             return page
@@ -761,7 +849,20 @@ class BrowserCore:
 
     async def get_all_tabs_titles(self) -> list[str]:
         async with self._op_lock:
-            return await asyncio.gather(*(p.title() for p in self.all_pages))
+            results = await asyncio.gather(
+                *(p.title() for p in self.all_pages), return_exceptions=True
+            )
+            titles: list[str] = []
+            for p, r in zip(self.all_pages, results):
+                if isinstance(r, BaseException):
+                    # 单个标签页标题取不到时回退 URL，不拖垮整个列表
+                    try:
+                        titles.append(p.url)
+                    except Exception:
+                        titles.append("")
+                else:
+                    titles.append(r)
+            return titles
 
     async def tabs_detail(self) -> list[dict]:
         """标签页清单（供 WebUI 展示与管理）。
@@ -769,6 +870,21 @@ class BrowserCore:
         返回每项的 index / title / url / active，标题取不到时回退到 URL。
         """
         async with self._op_lock:
+            # 清理已关闭的标签页，避免索引错位
+            if any(p.is_closed() for p in self.all_pages):
+                # 被删页在当前页左侧时，当前索引随左移再钳制，避免 active 指错
+                for i, p in enumerate(self.all_pages):
+                    if (p.is_closed() and self.current_index is not None
+                            and i < self.current_index):
+                        self.current_index -= 1
+                self.all_pages = [p for p in self.all_pages if not p.is_closed()]
+                if not self.all_pages:
+                    self.current_index = None
+                    self.page = None
+                else:
+                    self.current_index = min(self.current_index or 0,
+                                             len(self.all_pages) - 1)
+                    self.page = self.all_pages[self.current_index]
             cur = self.current_index if self.current_index is not None else 0
             items: list[dict] = []
             for i, p in enumerate(list(self.all_pages)):
@@ -805,7 +921,8 @@ class BrowserCore:
             except Exception:
                 await self._discard_page(page)
                 return "新标签页打开失败"
-            self.all_pages.append(page)
+            # goto 是长 await，期间 context.on("page") 可能已登记同一页，去重后再入列
+            self._register_page(page)
             self.current_index = len(self.all_pages) - 1
             self.page = page
             await self.save_cookies()
@@ -858,7 +975,8 @@ class BrowserCore:
     async def zoom_to_scale(self, scale: float) -> str | None:
         async with self._op_lock:
             page = await self._ensure_page()
-            await page.evaluate(f"document.body.style.zoom = {scale};")
+            # 参数化传值，避免 f-string 拼 JS（类型错误/注入隐患）
+            await page.evaluate("(v) => { document.body.style.zoom = v; }", float(scale))
             return None
 
     async def screenshot(
@@ -880,7 +998,9 @@ class BrowserCore:
 
             async def _shot() -> bytes | None:
                 if zoom_factor:
-                    await page.evaluate(f"document.body.style.zoom = {zoom_factor};")
+                    # 参数化传值，避免 f-string 拼 JS
+                    await page.evaluate("(v) => { document.body.style.zoom = v; }",
+                                        float(zoom_factor))
                     await page.evaluate("window.scrollTo(0, 0);")
 
                 # 优先用 CDP 直接截图：Playwright 的 page.screenshot() 在截图前会等待
@@ -1032,6 +1152,9 @@ class BrowserCore:
         否则 touchEnd 会报 "Must send a TouchStart first to start a new touch"。
         因此这里为触摸序列维持一个持久 session，序列结束后才释放。
         """
+        # CDP 触摸注入仅 Chromium 支持（embedded firefox/webkit 直接短路返回）
+        if self.browser_type != "chromium":
+            return {"success": False, "error": "触摸注入仅支持 Chromium 内核浏览器"}
         page = await self._ensure_page()
         type_map = {
             "start": "touchStart",
@@ -1054,14 +1177,16 @@ class BrowserCore:
             self._touch_client = client
 
         try:
+            # renderer 挂起时 send 可能永久卡死，统一 5s 超时（超时按本次注入失败处理）
             if kind == "end":
-                await client.send("Input.dispatchTouchEvent",
-                                  {"type": cdp_type, "touchPoints": []})
+                await asyncio.wait_for(
+                    client.send("Input.dispatchTouchEvent",
+                                {"type": cdp_type, "touchPoints": []}), 5)
             else:
-                await client.send("Input.dispatchTouchEvent", {
+                await asyncio.wait_for(client.send("Input.dispatchTouchEvent", {
                     "type": cdp_type,
                     "touchPoints": [{"x": x, "y": y}],
-                })
+                }), 5)
         finally:
             # 序列结束后释放 session
             if kind == "end":
@@ -1077,8 +1202,10 @@ class BrowserCore:
         if client is None:
             return
         try:
-            await client.send("Input.dispatchTouchEvent",
-                              {"type": "touchEnd", "touchPoints": []})
+            # 带 5s 超时，防止 renderer 挂起把 terminate 拖死
+            await asyncio.wait_for(
+                client.send("Input.dispatchTouchEvent",
+                            {"type": "touchEnd", "touchPoints": []}), 5)
         except Exception:
             pass
         try:
@@ -1087,68 +1214,229 @@ class BrowserCore:
             pass
         self._touch_client = None
 
-    async def start_screencast(self, on_frame=None, quality: int = 70,
-                               max_width: int = 1280) -> str | None:
-        """
-        启动 CDP 实时投屏（变化驱动推帧）。
+    # ======================================================
+    # 实时投屏（多订阅者 · 跟随当前标签页）
+    # ======================================================
 
-        :param on_frame: 收到帧时的回调，签名 (jpeg_bytes, (w, h)) -> None
-        :return: 投屏会话标识；失败返回 None
-        """
-        page = await self._ensure_page()
-        client = await page.context.new_cdp_session(page)
-        self._screencast_client = client
-        self._screencast_frames = 0
-
+    def _make_cast_handler(self, client):
+        """构造某个 CDP 会话的帧处理器（含 ACK）。"""
         def _on_frame(params):
+            # 只认当前会话：旧 client 的残留推帧直接丢弃（防双路推帧）
+            if self._cast_client is not client:
+                return
             try:
                 data = params.get("data", "")
-                if not data or on_frame is None:
+                if not data:
                     return
                 import base64 as _b64
                 raw = _b64.b64decode(data)
                 meta = params.get("metadata") or {}
                 size = (int(meta.get("deviceWidth") or 0),
                         int(meta.get("deviceHeight") or 0))
-                on_frame(raw, size if size[0] else None)
-                self._screencast_frames += 1
-                # 必须回 ACK，否则浏览器不再推新帧
-                asyncio.ensure_future(
-                    client.send("Page.screencastFrameAck",
-                                {"sessionId": params.get("sessionId")})
-                )
+                size = size if size[0] else None
+                for cb in list(self._cast_subs):
+                    try:
+                        cb(raw, size)
+                    except Exception as e:
+                        logger.debug(f"[Browser] 投屏订阅者处理失败: {e}")
+                # 必须回 ACK，否则浏览器不再推新帧（后台任务带超时，单次失败放弃）
+                self._spawn(self._ack_cast_frame(client, params.get("sessionId")))
             except Exception as e:
                 logger.debug(f"[Browser] 投屏帧处理失败: {e}")
+        return _on_frame
 
-        client.on("Page.screencastFrame", _on_frame)
+    async def _ack_cast_frame(self, client, session_id) -> None:
+        """回投屏帧 ACK；5s 超时兜底，失败仅放弃本次 ACK，不影响订阅者。"""
+        try:
+            await asyncio.wait_for(
+                client.send("Page.screencastFrameAck", {"sessionId": session_id}), 5
+            )
+        except Exception:
+            pass
 
-        # 画质/尺寸按配置（自动检测的结果会写回配置）
-        q = min(int(self.config.get("takeover_jpeg_quality", quality) or quality), 100)
-        mw = int(self.config.get("takeover_max_width", max_width) or max_width)
-        await client.send("Page.startScreencast", {
-            "format": "jpeg",
-            "quality": max(10, q),
-            "maxWidth": max(320, mw),
-            "maxHeight": max(240, int(mw * 0.75)),
-            "everyNthFrame": 1,
-        })
-        logger.info(f"[Browser] 实时投屏已启动 quality={q} maxWidth={mw}")
-        return f"screencast-{id(client)}"
+    async def _reattach_cast(self, page, quality: int | None = None,
+                             max_width: int | None = None) -> None:
+        """把投屏 CDP 会话挂到指定页（先摘旧的再挂新的）。"""
+        old = self._cast_client
+        if old is not None:
+            # CDP send 全部带 5s 超时，防 renderer 挂起卡死守护循环
+            try:
+                await asyncio.wait_for(old.send("Page.stopScreencast"), 5)
+            except Exception:
+                pass
+            try:
+                await old.detach()
+            except Exception:
+                pass
+            self._cast_client = None
+            self._cast_page = None
+        if page is None or page.is_closed():
+            return
+        client = None
+        try:
+            client = await page.context.new_cdp_session(page)
+            # 先登记会话再 startScreencast：帧回调按 client 身份过滤旧会话残帧，
+            # 若登记晚于推帧，首帧会被丢弃且无 ACK，投屏会永久停帧
+            self._cast_client = client
+            self._cast_page = page
+            client.on("Page.screencastFrame", self._make_cast_handler(client))
+            if quality is None:
+                quality = self._cast_quality
+            if max_width is None:
+                max_width = self._cast_max_width
+            q = min(int(quality if quality is not None else
+                        self.config.get("takeover_jpeg_quality", 70) or 70), 100)
+            mw = int(max_width if max_width is not None else
+                     self.config.get("takeover_max_width", 1280) or 1280)
+            await asyncio.wait_for(client.send("Page.startScreencast", {
+                "format": "jpeg",
+                "quality": max(10, q),
+                "maxWidth": max(320, mw),
+                "maxHeight": max(240, int(mw * 0.75)),
+                "everyNthFrame": 1,
+            }), 5)
+            # 激活该标签页：后台标签不重绘会让画面停滞
+            try:
+                await asyncio.wait_for(client.send("Page.bringToFront", {}), 5)
+            except Exception:
+                pass
+        except asyncio.CancelledError:
+            # 被 stop_screencast 取消时同样释放会话，避免与停止逻辑竞态泄漏
+            if self._cast_client is client:
+                self._cast_client = None
+                self._cast_page = None
+            if client is not None:
+                try:
+                    await client.detach()
+                except Exception:
+                    pass
+            raise
+        except Exception as e:
+            # 挂载失败释放已建会话，避免泄漏且每 0.5s 重试累积
+            if self._cast_client is client:
+                self._cast_client = None
+                self._cast_page = None
+            if client is not None:
+                try:
+                    await client.detach()
+                except Exception:
+                    pass
+            logger.warning(f"[Browser] 投屏挂载失败，稍后重试: {str(e)[:120]}")
+
+    async def _cast_loop(self) -> None:
+        """投屏守护：盯着当前页变化，自动把 CDP 会话重挂过去。"""
+        try:
+            logger.info("[Browser] 投屏守护已启动（跟随当前标签页）")
+            while self._cast_running:
+                try:
+                    # 投屏中的页被关掉 → 摘除，下一轮挂到新的当前页
+                    if self._cast_page is not None and self._cast_page.is_closed():
+                        await self._reattach_cast(None)
+                    # 当前页被关掉 → 从存活页里挑一个顶上
+                    if self.page is not None and self.page.is_closed():
+                        alive = [p for p in self.all_pages if not p.is_closed()]
+                        self.all_pages = alive
+                        if alive:
+                            self.current_index = len(alive) - 1
+                            self.page = alive[-1]
+                        else:
+                            self.current_index = None
+                            self.page = None
+                    if self.page is not self._cast_page:
+                        await self._reattach_cast(self.page)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.debug(f"[Browser] 投屏守护循环异常: {e}")
+                await asyncio.sleep(0.5)
+        except asyncio.CancelledError:
+            pass
+
+    async def subscribe_cast(self, on_frame=None, quality: int | None = None,
+                             max_width: int | None = None) -> str | None:
+        """订阅投屏帧（多订阅者）。首个订阅者会启动投屏守护。"""
+        # 仅 Chromium 内核支持 CDP 投屏：embedded firefox/webkit 记一次日志即返回，
+        # 不进入守护循环反复刷错误日志
+        if self.browser_type != "chromium":
+            logger.info("[Browser] 当前浏览器内核不支持 CDP 投屏，已忽略投屏订阅")
+            self._cast_running = False
+            return None
+        # 全程持锁：防止 stop_screencast 在 await task 期间新订阅覆盖状态
+        async with self._cast_lock:
+            if on_frame is not None:
+                self._cast_subs.add(on_frame)
+            if quality is not None:
+                self._cast_quality = quality
+            if max_width is not None:
+                self._cast_max_width = max_width
+            if not self._cast_running:
+                self._cast_running = True
+                self._cast_task = asyncio.create_task(self._cast_loop())
+        return "screencast-managed"
+
+    async def unsubscribe_cast(self, on_frame=None) -> None:
+        """退订投屏帧；所有订阅者都退订后自动停止投屏。"""
+        # 退订+判空在锁内原子完成，避免与并发 subscribe 的窗口竞态
+        async with self._cast_lock:
+            if on_frame is not None:
+                self._cast_subs.discard(on_frame)
+            empty = not self._cast_subs
+        if empty:
+            await self.stop_screencast()
+
+    async def start_screencast(self, on_frame=None, quality: int = 70,
+                               max_width: int = 1280) -> str | None:
+        """兼容旧接口：等价于订阅投屏（quality/max_width 透传给投屏挂载）。"""
+        return await self.subscribe_cast(on_frame, quality=quality,
+                                         max_width=max_width)
 
     async def stop_screencast(self) -> None:
-        client = getattr(self, "_screencast_client", None)
-        if client is None:
-            return
-        try:
-            await client.send("Page.stopScreencast")
-        except Exception:
-            pass
-        try:
-            await client.detach()
-        except Exception:
-            pass
-        self._screencast_client = None
+        """完全停止投屏（断开所有订阅者并销毁 CDP 会话）。"""
+        # 状态转换/清订阅/取任务全程持锁，防止停止期间新订阅者覆盖状态；
+        # _cast_loop 不取这把锁，锁内取引用、锁外 await task，无死锁风险
+        async with self._cast_lock:
+            self._cast_running = False
+            task = self._cast_task
+            self._cast_task = None
+            client = self._cast_client
+            self._cast_client = None
+            self._cast_page = None
+            self._cast_subs.clear()
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+        if client is not None:
+            try:
+                await asyncio.wait_for(client.send("Page.stopScreencast"), 5)
+            except Exception:
+                pass
+            try:
+                await client.detach()
+            except Exception:
+                pass
         logger.info("[Browser] 实时投屏已停止")
+
+    async def _on_new_page(self, page) -> None:
+        """弹窗 / 链接新开标签页：纳入管理并跟随为当前页。"""
+        try:
+            # 事件回调在 _op_lock 之外触发，这里显式持锁保护共享状态
+            # （经 _spawn 的独立任务进入，本就不持有该锁，无重入风险）
+            async with self._op_lock:
+                if page in self.all_pages or page.is_closed():
+                    return
+                self._register_page(page)
+                self.current_index = len(self.all_pages) - 1
+                self.page = page
+                await self._setup_render_mode_route(page)
+                await self.save_cookies()
+                logger.info("[Browser] 检测到新标签页（弹窗/跳转），已跟随为当前页")
+        except Exception as e:
+            logger.debug(f"[Browser] 新标签页处理失败: {e}")
 
     async def viewport_size(self) -> tuple[int, int]:
         """当前视口尺寸（供接管坐标换算）。"""
@@ -1185,13 +1473,15 @@ class BrowserCore:
                     lambda: page.goto(url, wait_until="domcontentloaded"),
                 )
                 await page.evaluate(
-                    f"document.body.style.zoom = {self.config['zoom_factor']};"
+                    "(v) => { document.body.style.zoom = v; }",
+                    float(self.config["zoom_factor"]),
                 )
             except Exception:
                 await self._discard_page(page)
                 return "URL 访问失败"
 
-            self.all_pages.append(page)
+            # goto 是长 await，期间 context.on("page") 可能已登记同一页，去重后再入列
+            self._register_page(page)
             self.current_index = len(self.all_pages) - 1
             self.page = page
 
@@ -1215,10 +1505,15 @@ class BrowserCore:
             def on_popup(popup: Page):
                 nonlocal new_page, page
                 new_page = popup
-                # 切换当前页到 popup
-                self.all_pages.append(popup)
+                # 切换当前页到 popup（统一登记：去重 + 关闭监听）
+                self._register_page(popup)
                 self.current_index = len(self.all_pages) - 1
                 self.page = popup
+                # popup 同样要绑定渲染模式路由；同步回调里转后台任务补装
+                try:
+                    self._spawn(self._setup_render_mode_route(popup))
+                except Exception:
+                    pass
 
             page.on("popup", on_popup)
 
