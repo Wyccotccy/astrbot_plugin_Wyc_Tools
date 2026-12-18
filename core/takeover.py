@@ -20,7 +20,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -28,6 +27,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from astrbot.api import logger
+
+from .cast_stream import CastStream, frame_event
 
 
 # ==================== 结束原因 ====================
@@ -120,6 +121,8 @@ class TakeoverSession:
     # 由外部注入的浏览器操作句柄
     browser_call: Callable[..., Awaitable[Any]] | None = None
     viewport: tuple[int, int] = (1280, 720)
+    _touch_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    _touch_id: str | None = None
 
     # ---------- 计时 ----------
 
@@ -286,10 +289,45 @@ class TakeoverSession:
             await self.browser_call("press_key_raw", key=str(key))
 
     async def _apply_touch(self, data: dict) -> None:
-        """移动端真触摸事件。"""
+        """按手势串行转发触点，避免断线后的旧抬手干扰新手势。"""
         kind = data.get("kind", "")
-        x, y = self._denorm(float(data.get("x", 0)), float(data.get("y", 0)))
-        await self.browser_call("touch_raw", kind=kind, x=x, y=y)
+        if kind not in ("start", "add", "move", "end", "cancel"):
+            raise ValueError("未知触摸事件")
+        gesture = str(data.get("gesture", "legacy"))
+        points = []
+        if kind in ("start", "add", "move"):
+            # 兼容旧版单点 x/y。触点顺序在整个手势内固定。
+            raw = data.get("points", [data])
+            if not isinstance(raw, list) or not 1 <= len(raw) <= 2:
+                raise ValueError("需要一至两个触点")
+            w, h = self.viewport
+            for i, point in enumerate(raw):
+                x, y = float(point["x"]), float(point["y"])
+                if not (0 <= x <= 1 and 0 <= y <= 1):
+                    raise ValueError("触点超出画面")
+                px, py = self._denorm(x, y)
+                points.append({"id": i, "x": min(px, w - 1), "y": min(py, h - 1)})
+        async with self._touch_lock:
+            if self.finished.is_set():
+                raise RuntimeError("接管已结束")
+            if kind != "start" and self._touch_id != gesture:
+                raise ValueError("触摸手势已失效")
+            try:
+                await self.browser_call("touch_raw", kind=kind, points=points)
+            except (Exception, asyncio.CancelledError):
+                self._touch_id = None
+                raise
+            self._touch_id = None if kind in ("end", "cancel") else gesture
+
+    async def cancel_touch(self) -> None:
+        async with self._touch_lock:
+            if self._touch_id is None:
+                return
+            self._touch_id = None
+            try:
+                await self.browser_call("release_touch")
+            except Exception as exc:
+                logger.debug(f"[Takeover] 取消触摸失败: {exc}")
 
 
 # ==================== 管理器 ====================
@@ -357,6 +395,7 @@ class TakeoverManager:
             if self.session and not self.session.finished.is_set():
                 old_sess = self.session
                 old_sess.finish(REASON_ABORTED)
+                await old_sess.cancel_touch()
                 await self._stop_screencast()
 
             try:
@@ -414,6 +453,7 @@ class TakeoverManager:
             if session is not None and sess is not session:
                 return
             sess.finish(reason)
+            await sess.cancel_touch()
             logger.info(f"[Takeover] 会话结束 {sess.session_id} 原因={reason}")
             await self._stop_screencast()
             await sess.notify_state()
@@ -550,8 +590,7 @@ class TakeoverManager:
     @staticmethod
     def frame_to_sse(frame: bytes) -> bytes:
         """把一帧编码成 SSE 消息（base64）。"""
-        b64 = base64.b64encode(frame).decode("ascii")
-        return f"event: frame\ndata: {b64}\n\n".encode("utf-8")
+        return frame_event(frame)
 
     @staticmethod
     def state_to_sse(payload: dict) -> bytes:
@@ -559,7 +598,7 @@ class TakeoverManager:
         import json
         return f"event: state\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
 
-    async def stream_for(self, viewer_id: str):
+    async def stream_for(self, viewer_id: str, *, adaptive=False):
         """
         生成给某个订阅者的 SSE 事件流。
 
@@ -571,19 +610,19 @@ class TakeoverManager:
             return
 
         viewer = sess.add_viewer(viewer_id)
+        stream = CastStream(adaptive=adaptive)
         try:
             # 首帧：让用户立刻看到画面，不用等下一次变化
             if sess.latest_frame:
-                yield self.frame_to_sse(sess.latest_frame)
+                yield await stream.send(sess.latest_frame)
             yield self.state_to_sse(sess.status_payload())
 
             last_state = time.time()
             while not sess.finished.is_set() and not viewer.closed:
                 try:
-                    frame = await asyncio.wait_for(viewer.queue.get(), timeout=0.5)
-                    yield self.frame_to_sse(frame)
-                except asyncio.TimeoutError:
-                    pass
+                    event = await stream.receive(viewer.queue)
+                    if event and not viewer.closed:
+                        yield event
                 except asyncio.CancelledError:
                     break
                 # 每 0.5 秒补一次状态：既当心跳（前端据此判断服务器是否卡住），
@@ -605,6 +644,7 @@ class TakeoverManager:
         sess = self.session
         if sess and not sess.finished.is_set():
             sess.finish(REASON_ABORTED)
+            await sess.cancel_touch()
             # 卸载清理同样补触发结束回调（finish 不发回调，_fire_finished 幂等），
             # 避免 on_finished（唤醒 AI）在此路径上永久丢失
             await self._fire_finished(sess)

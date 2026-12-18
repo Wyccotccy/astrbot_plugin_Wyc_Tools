@@ -14,18 +14,11 @@ from pathlib import Path
 
 import aiohttp
 
-try:
-    from astrbot.api import logger
-    from astrbot.api.event import AstrMessageEvent, MessageChain
-    from astrbot.api.provider import LLMResponse, ProviderRequest
-    from astrbot.api.star import Context
-    from astrbot.core.agent.message import TextPart
-except ModuleNotFoundError as exc:
-    if exc.name != 'astrbot':
-        raise
-    import logging
-    logger = logging.getLogger(__name__)
-    TextPart = MessageChain = None
+from astrbot.api import logger
+from astrbot.api.event import AstrMessageEvent, MessageChain
+from astrbot.api.provider import LLMResponse, ProviderRequest
+from astrbot.api.star import Context
+from astrbot.core.agent.message import TextPart
 
 
 async def _read_payload():

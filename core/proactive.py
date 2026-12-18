@@ -1,7 +1,6 @@
 """Own one optional proactive chat service, never a second AstrBot Star."""
 import asyncio
 import json
-import logging
 import re
 import time
 from functools import partial
@@ -9,11 +8,11 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import yaml
+from astrbot.api import logger
 
 from .greeting import Greeting, _is_private_event
 from . import greeting_migration as migration
 
-log = logging.getLogger(__name__)
 PLUGIN_NAME = 'astrbot_plugin_proactive_chat'
 SCHEMA = json.loads(Path(__file__).with_name('greeting_schema.json').read_text('utf8'))
 DEFAULTS = {key: spec['default'] for key, spec in SCHEMA.items()}
@@ -86,7 +85,7 @@ class Installation:
             if getter and any(matches(m) for m in getter()):
                 return CONFLICT
         except Exception:
-            log.exception('主动消息插件安装状态检查失败')
+            logger.exception('主动消息插件安装状态检查失败')
             return UNKNOWN
         return ''
 
@@ -160,7 +159,7 @@ class ProactiveModule:
                     stored = json.loads(self.file.read_text('utf8'))
                     self.config = validate({**DEFAULTS, **stored}, stored)
                 except Exception:
-                    log.exception('主动消息设置读取失败，内置版保持关闭')
+                    logger.exception('主动消息设置读取失败，内置版保持关闭')
                     self.config = dict(DEFAULTS)
             await self._refresh()
 
@@ -184,7 +183,7 @@ class ProactiveModule:
                 try:
                     self._write(self.config)
                 except OSError:
-                    log.exception('主动消息已暂停，关闭状态持久化失败')
+                    logger.exception('主动消息已暂停，关闭状态持久化失败')
             return
         if not self.config['enabled']:
             await self._stop()

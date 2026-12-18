@@ -1,6 +1,5 @@
 """Run from the plugin root with python -m unittest discover -s tests."""
 import asyncio
-import logging
 import sys
 import tempfile
 import time
@@ -9,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-with patch.dict(sys.modules, {'astrbot.api': SimpleNamespace(logger=logging.getLogger('test'))}):
+with patch.dict(sys.modules, {'astrbot.api': SimpleNamespace(logger=Mock())}):
     from core import browser, supervisor
 
 
@@ -62,9 +61,11 @@ class Resources(unittest.IsolatedAsyncioTestCase):
             fake = AsyncMock()
             fake.initialize.side_effect = failure
             with (patch.dict(sys.modules, {'core.browser': browser}),
-                  patch.object(browser, 'BrowserCore', return_value=fake), self.assertLogs('test')):
+                  patch.object(browser, 'BrowserCore', return_value=fake),
+                  patch.object(supervisor, 'logger') as reporter):
                 with self.assertRaises(failure):
                     await self.sup.call('search')
+                reporter.error.assert_called_once()
             fake.terminate.assert_awaited_once()
             self.assertIsNone(self.sup.browser)
 

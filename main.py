@@ -18,7 +18,6 @@ import textwrap
 from email.mime.text import MIMEText
 from email.header import Header
 from email.utils import formataddr
-from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Any, Tuple
 from urllib.parse import urlencode, quote as url_quote, urljoin
@@ -31,7 +30,7 @@ from quart import jsonify, request
 from astrbot.api import logger
 from astrbot.api.event import filter, AstrMessageEvent
 from astrbot.api.star import Context, Star
-from astrbot.api.message_components import Plain, Reply, File, Image
+from astrbot.api.message_components import Reply, Image
 try:
     from astrbot.core.agent.message import TextPart
 except ImportError:  # 极旧版本框架无此类，退化为 system_prompt 注入
@@ -46,13 +45,14 @@ from .core.supervisor import BrowserSupervisor
 from .core.favorite import FavoriteManager
 from .core.ticks_overlay import TickOverlay
 from .core.action_overlay import ActionOverlay
+from .core.cast_stream import CastStream
 from .core.takeover import (
     TakeoverManager,
     Viewer,
     REASON_USER_END, REASON_IDLE_TIMEOUT, REASON_MAX_TIMEOUT,
-    REASON_BROWSER_GONE, REASON_ABORTED, REASON_TEXT,
+    REASON_ABORTED, REASON_TEXT,
 )
-from .core.image_utils import convert_image_format, get_format_from_config, get_output_ext
+from .core.image_utils import convert_image_format, get_format_from_config
 
 import mcp
 
@@ -6130,6 +6130,10 @@ class Main(Star):
             umo = event.unified_msg_origin
 
             async def _browser_call(method: str, **kwargs):
+                if method == "release_touch":
+                    # 接管收尾时只释放现存浏览器，避免为取消触点重启浏览器。
+                    core = self.browser_supervisor.browser
+                    return await core.release_touch() if core else None
                 return await self.browser_supervisor.call(method, **kwargs)
 
             def _resolve_group_id() -> str:
@@ -6543,6 +6547,7 @@ class Main(Star):
             # 浏览器接管（v5.4.0）
             self.context.register_web_api(f"/{PLUGIN_NAME}/takeover_status", self.handle_takeover_status, ["GET"], "接管状态")
             self.context.register_web_api(f"/{PLUGIN_NAME}/takeover_stream", self.handle_takeover_stream, ["GET"], "接管画面流(SSE)")
+            self.context.register_web_api(f"/{PLUGIN_NAME}/takeover_stream_fast", self.handle_takeover_stream_fast, ["GET"], "接管画面流(局部更新)")
             self.context.register_web_api(f"/{PLUGIN_NAME}/takeover_action", self.handle_takeover_action, ["POST"], "接管操作注入")
             self.context.register_web_api(f"/{PLUGIN_NAME}/takeover_end", self.handle_takeover_end, ["POST"], "结束接管")
 
@@ -7546,9 +7551,11 @@ class Main(Star):
             logger.error(f"[Browser] 安装系统依赖失败: {e}", exc_info=True)
             return jsonify({"success": False, "error": _safe_error_msg(e)})
 
-    async def handle_takeover_stream(self):
+    async def handle_takeover_stream_fast(self):
+        return await self.handle_takeover_stream(adaptive=True)
+
+    async def handle_takeover_stream(self, *, adaptive=False):
         """SSE 画面流：接管中推接管帧；无会话时退化为常驻预览（只读画面）。"""
-        import base64
         from starlette.responses import StreamingResponse
 
         mgr = self.takeover_manager
@@ -7556,7 +7563,7 @@ class Main(Star):
         if mgr.session and not mgr.session.finished.is_set():
             viewer_id = uuid.uuid4().hex[:10]
             return StreamingResponse(
-                mgr.stream_for(viewer_id),
+                mgr.stream_for(viewer_id, adaptive=adaptive),
                 media_type="text/event-stream",
                 headers={
                     "Cache-Control": "no-cache, no-transform",
@@ -7578,15 +7585,8 @@ class Main(Star):
             def receive(raw, size=None):
                 viewer.offer(raw)
 
-            def _sse_frame(frame: bytes) -> bytes:
-                b64 = base64.b64encode(frame).decode("ascii")
-                return f"event: frame\ndata: {b64}\n\n".encode("utf-8")
-
-            def _sse_state(payload: dict) -> bytes:
-                return (
-                    "event: state\ndata: "
-                    + json.dumps(payload, ensure_ascii=False) + "\n\n"
-                ).encode("utf-8")
+            stream = CastStream(preview=True, adaptive=adaptive)
+            _sse_state = mgr.state_to_sse
 
             self._preview_viewers[vid] = viewer
             try:
@@ -7600,10 +7600,9 @@ class Main(Star):
                                           "ts": time.time()})
                         break
                     try:
-                        frame = await asyncio.wait_for(viewer.queue.get(), timeout=0.5)
-                        yield _sse_frame(frame)
-                    except asyncio.TimeoutError:
-                        pass
+                        event = await stream.receive(viewer.queue)
+                        if event and not viewer.closed:
+                            yield event
                     except asyncio.CancelledError:
                         break
                     if time.time() - last_beat >= 2.0:
@@ -7630,6 +7629,8 @@ class Main(Star):
             sess = self.takeover_manager.session
             if not sess or sess.finished.is_set():
                 return jsonify({"success": False, "error": "接管已结束"})
+            if data.get("session_id", sess.session_id) != sess.session_id:
+                return jsonify({"success": False, "error": "原接管已结束"})
 
             action = data.get("action", "")
             payload = data.get("data") or {}

@@ -1,5 +1,12 @@
 # 更新日志
 
+## [5.11.8] - 2026-12-19 · 触屏接管与省流投屏
+
+- 手机和平板的手指操作通过 Chromium 原生触摸接口传递。支持单指、双指和取消手势，离开页面时释放触点。修复鼠标拖动时按下事件发送过晚的问题。
+- 画面只读时允许在预览区域滚动控制面板。全屏入口移至画面下方，浏览器限制原生全屏时自动使用页面内全屏。
+- 接管和预览按各自的刷新率发送最新画面，跳过重复帧。小范围变化使用 PNG 局部更新，连续大幅变化时压缩中间帧，停稳后补发原图。保留旧版完整帧接口。
+- 主动消息与内置陪伴统一从 `astrbot.api` 导入 `logger`，离线测试使用模拟对象。修正独立版迁移说明中的作者署名。
+
 ## [5.11.7] - 2026-12-19 · 数据迁移与自动频率
 
 - 支持从[独立主动陪伴 v2.5.8](https://github.com/Wyccotccy/astrbot_plugin_proactive_greeting) 预览并导入用户。按原平台绑定机器人，保留开关、总结、兴趣、心流留言和未到期计划。
@@ -731,24 +738,14 @@ webkit 启动成功；依赖检测函数 5 组用例全通过。
 市场安全审查指出 `core/action_overlay.py` 与 `core/takeover.py` 的 `try/except` 兜底分支
 使用了 Python 内置 `logging` 模块。按日志规范，logger 必须且只能从 `astrbot.api` 导入。
 
-```python
-# 修改前
-try:
-    from astrbot.api import logger
-except Exception:  # pragma: no cover - 极端环境兜底
-    import logging
-    logger = logging.getLogger(__name__)
-
-# 修改后
-from astrbot.api import logger
-```
+移除兜底分支后，统一使用 `from astrbot.api import logger`。
 
 全插件复查：7 个模块（main / browser / supervisor / favorite / downloader /
 action_overlay / takeover）的 logger 现均来自 `astrbot.api`，无内置 `logging` 残留。
 
 **验证**
 - `py_compile` 语法通过（action_overlay / takeover / main）
-- 全插件 `grep` 扫描：`import logging`、`from logging`、`logging.getLogger` 均为零命中
+- 扫描全插件的 Python 源码，确认已移除内置日志库导入和实例创建。
 - 真实导入自检：两个模块的 logger 类型均为 `_PluginContextLogger`（来自 `astrbot.api`）
 - 功能回归：前端 12 项、键盘 29 项、后端键盘注入 17 项、唤醒链路 14 项 —— **全部通过**
 

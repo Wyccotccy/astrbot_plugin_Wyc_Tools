@@ -14,13 +14,19 @@
 为 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 提供 **110 个 LLM 可调用工具**，覆盖 QQ 空间、群管理、消息收发、记忆管理与浏览器自动化。另有可选的主动陪伴模块，支持私聊总结、定时问候和后续跟进。
 
 <p>
-  <img src="https://img.shields.io/badge/version-5.11.7-blue" alt="version">
+  <img src="https://img.shields.io/badge/version-5.11.8-blue" alt="version">
   <img src="https://img.shields.io/badge/AstrBot-%3E%3D4.24.2-green" alt="astrbot">
   <img src="https://img.shields.io/badge/NapCat-%3E4.17.55-orange" alt="napcat">
   <img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="license">
 </p>
 
 ---
+
+## 浏览器接管
+
+AI 请求接管后，打开插件 WebUI 的 **浏览器接管**。在实时画面上点按、滑动或长按，远端 Chromium 会按网页自身的触摸规则处理。支持多点触摸的页面还可以双指操作，松开任意一指即结束本次双指手势。操作面板本身可在画面外滑动。需要输入文字时，使用画面下的输入框和虚拟键盘。完成后点击 **结束操作**。
+
+画面流会跳过重复帧，小范围变化只传变化区域。连续滚动时，大画面会暂时降低分辨率，停稳后恢复配置的原图。只读预览使用更低的刷新率。升级后请刷新 WebUI，旧页面仍可接收完整帧。原生触摸和实时投屏需要 Chromium，服务器端无需另外安装浏览器扩展。
 
 ## 主动消息
 
@@ -38,7 +44,7 @@ v5.11.7 将主动陪伴整合到插件 WebUI。只使用内置版时，无需另
 
 **独立版优先。** 安装 `astrbot_plugin_proactive_chat` 或 `astrbot_plugin_proactive_greeting` 后，即使停用，内置调度仍会关闭。独立主动陪伴 v2.5.8 正在运行且所选适配器只连接一个账号时，可以通过本插件向独立版添加好友。此时仍由独立版管理用户和频率。
 
-以下步骤适用于独立主动陪伴 v2.5.8（dsh-user）。内置模块以该版本为基础。
+以下步骤适用于 Wyccotccy 的独立主动陪伴 v2.5.8。内置模块以该版本为基础。
 
 1. 备份独立版数据和配置。卸载独立插件时选择保留数据，然后在本插件点击 **重新检查**。
 2. 打开 **主动消息 → 用户管理 → 预览迁移**。核对用户数、总结、计划和来源平台，为每个 QQ 平台选择对应的在线机器人。
@@ -641,6 +647,10 @@ docker run -v /opt/astrbot_flash:/tmp/astrbot_flash:ro ...
 ## 更新日志
 
 完整历史见 [CHANGELOG.md](CHANGELOG.md)。
+
+### v5.11.8 — 触摸接管和画面传输
+
+接入 Chromium 原生触摸，优化滑动时的画面传输和鼠标拖动，修复主动陪伴与测试代码的日志导入问题。详见[浏览器接管](#浏览器接管)。
 
 ### v5.11.7 — 主动陪伴与数据迁移
 

@@ -1742,7 +1742,7 @@ if (!window.AstrBotPluginView && !window.AstrBotPluginPage) {
         let tkActiveFlag = false;    // 是否正处于接管中
         let tkPollTimer = null;      // 状态轮询定时器
         let tkState = null;          // 最近一次服务端状态
-        let tkDisplayRect = null;    // 画面显示区域（用于坐标换算）
+        let tkSessionId = null;
 
         function showTkStatus(msg, type) {
             tkStatus.textContent = msg;
@@ -2085,6 +2085,7 @@ if (!window.AstrBotPluginView && !window.AstrBotPluginPage) {
         // ---- 常驻预览：浏览器运行中、无接管会话时也能看画面（只读） ----
         let tkPreviewMode = false;
         function enterPreview() {
+            if (tkActiveFlag) exitTakeover();
             tkActiveFlag = false;    // 预览只读：从接管切到预览必须退出可操作态
             tkPreviewMode = true;
             setTkView('active');
@@ -2100,8 +2101,11 @@ if (!window.AstrBotPluginView && !window.AstrBotPluginPage) {
         }
 
         function enterTakeover(res) {
+            if (tkPreviewMode || (tkActiveFlag && tkSessionId !== res.session.session_id)) exitTakeover();
+            tkSessionId = res.session.session_id;
             tkPreviewMode = false;
             tkActiveFlag = true;
+            tkActive.classList.add('interactive');
             setTkView('active');
             tkReason.textContent = res.reason ? ('AI 请求接管：' + res.reason) : 'AI 已请求用户接管';
             updateTimer(res.session);
@@ -2123,11 +2127,22 @@ if (!window.AstrBotPluginView && !window.AstrBotPluginPage) {
         function exitTakeover() {
             tkStatusSeq++;
             lastSubAttempt = 0;
+            // 离开时仍需释放已发到远端的按下事件，取消尚未发送的点击。
+            const release = tkSendQueue.find(item => ['end', 'cancel', 'up'].includes(item.data.kind));
+            tkSendQueue.length = 0;
+            if (release) {
+                if (release.action === 'touch') release.data.kind = 'cancel';
+                tkSendQueue.push(release);
+            }
+            cancelInput();
+            tkSessionId = null;
+            tkActive.classList.remove('interactive');
+            document.body.classList.remove('tk-fs-css');
+            updateTkFullLabel();
             tkActiveFlag = false;
             tkPreviewMode = false;
             tkSubGen++;              // 在途订阅落定后按代次识别并立即退订
             unsubscribeFrames();
-            tkSendQueue.length = 0;  // 丢弃旧会话积压的待发操作
             if (tkMtr.timer) { clearInterval(tkMtr.timer); tkMtr.timer = null; }
             tkCursor.classList.remove('on');
             setTkView('idle');
@@ -2189,14 +2204,13 @@ if (!window.AstrBotPluginView && !window.AstrBotPluginPage) {
             el.className = 'v' + (cls ? ' ' + cls : '');
         }
 
-        /** 收到一帧时记录（base64 长度 → 近似原始字节 = len * 3/4） */
+        /** 统计实际收到的 SSE 画面数据字符数（ASCII，包含 Base64 开销）。 */
         function recordFrame(b64Len) {
             const now = performance.now();
             tkMtr.count += 1;
             tkMtr.lastAt = now;
 
-            const bytes = Math.floor((b64Len || 0) * 3 / 4);
-            tkMtr.bytesWin.push([now, bytes]);
+            tkMtr.bytesWin.push([now, b64Len]);
             const cutoff = now - 5000;
             while (tkMtr.bytesWin.length && tkMtr.bytesWin[0][0] < cutoff) {
                 tkMtr.bytesWin.shift();
@@ -2243,7 +2257,7 @@ if (!window.AstrBotPluginView && !window.AstrBotPluginPage) {
         function startMetrics() {
             if (tkMtr.timer) return;
             tkMtr.timer = setInterval(() => {
-                if (!tkActiveFlag) return;
+                if (!tkActiveFlag && !tkPreviewMode) return;
                 refreshMetrics();
             }, 1000);
         }
@@ -2286,6 +2300,7 @@ if (!window.AstrBotPluginView && !window.AstrBotPluginPage) {
 
             // ---- 刷新率：最近 5 秒实收帧数 / 时长 ----
             const win = tkMtr.bytesWin;
+            while (win.length && win[0][0] < now - 5000) win.shift();
             let fpsVal = 0;
             if (win.length >= 1) {
                 const span = Math.max(1, (now - win[0][0]) / 1000);
@@ -2308,7 +2323,7 @@ if (!window.AstrBotPluginView && !window.AstrBotPluginPage) {
 
             // ---- 带宽：窗口内字节 / 窗口时长 ----
             if (mtrBandwidth) {
-                if (win.length >= 2) {
+                if (win.length) {
                     const span = Math.max(1, (now - win[0][0]) / 1000);
                     const totalBytes = win.reduce((s, it) => s + it[1], 0);
                     const kbps = totalBytes / span / 1024;
@@ -2317,8 +2332,8 @@ if (!window.AstrBotPluginView && !window.AstrBotPluginPage) {
                         : kbps.toFixed(0) + ' KB/s';
                     setMtrClass(mtrBandwidth,
                         serverStalled ? 'danger' : (frameIdle ? 'warn' : 'ok'));
-                } else if (tkMtr.count === 0) {
-                    mtrBandwidth.textContent = '–';
+                } else {
+                    mtrBandwidth.textContent = tkMtr.count ? '0 KB/s' : '–';
                 }
             }
             if (mtrBandwidthSub) {
@@ -2333,6 +2348,7 @@ if (!window.AstrBotPluginView && !window.AstrBotPluginPage) {
         }
 
         // ---- SSE 画面订阅 ----
+        let tkLegacyStream = false;
         function subscribeFrames() {
             lastSubAttempt = Date.now();
             if (!bridge.subscribeSSE) {
@@ -2342,14 +2358,22 @@ if (!window.AstrBotPluginView && !window.AstrBotPluginPage) {
             resetMetrics();
             startMetrics();
             const gen = ++tkSubGen;  // 本次订阅的代次
+            resetPainting();
             showOverlay('正在连接画面…');
-            bridge.subscribeSSE('takeover_stream', {
-                onOpen: () => { if (gen === tkSubGen) hideOverlay(); },
+            bridge.subscribeSSE(tkLegacyStream ? 'takeover_stream' : 'takeover_stream_fast', {
                 onClose: () => {
-                    if (gen === tkSubGen) { tkSubGen++; tkSubId = null; }
+                    if (gen === tkSubGen) {
+                        cancelInput();
+                        tkFrameReady = false;
+                        tkSubGen++; tkSubId = null;
+                        showOverlay('画面连接已关闭，正在重试…');
+                    }
                 },
                 onError: () => {
                     if (gen !== tkSubGen) return;   // 旧订阅的残留回调，忽略
+                    cancelInput();
+                    tkFrameReady = false;
+                    if (!tkMtr.count) tkLegacyStream = true;
                     tkSubGen++;
                     showOverlay('画面连接中断，正在重试…');
                     if (tkSubId && bridge.unsubscribeSSE) {
@@ -2361,13 +2385,11 @@ if (!window.AstrBotPluginView && !window.AstrBotPluginPage) {
                 onMessage: (msg) => {
                     if (gen !== tkSubGen) return;
                     const evType = msg.eventType || 'message';
-                    if (evType === 'frame') {
+                    if (evType === 'frame' || evType === 'patch') {
                         if (msg.raw) {
                             // 指标在用户端计算：既量「帧到达节奏」也量「数据量」
                             recordFrame(msg.raw.length);
-                            paintFrame(msg.raw);
-                            hideOverlay();
-                            refreshMetrics();
+                            paintFrame(msg.raw, evType === 'patch', gen);
                         }
                     } else if (evType === 'state') {
                         const st = msg.parsed;
@@ -2413,40 +2435,68 @@ if (!window.AstrBotPluginView && !window.AstrBotPluginPage) {
                 tkSubId = id;
             }).catch(e => {
                 if (gen !== tkSubGen) return;
+                tkLegacyStream = true;
                 tkSubId = null;
                 lastSubAttempt = Date.now();
                 showOverlay('画面订阅失败: ' + e.message);
             });
         }
 
-        // 画面绘制：等图片解码完成后再一次性切换，避免出现「先白屏后出图」的闪烁
-        let tkPendingFrame = null;
-        let tkPainting = false;
-        function paintFrame(b64) {
-            if (tkPainting) { tkPendingFrame = b64; return; }  // 只保留最新帧
-            tkPainting = true;
-            const img = new Image();
-            img.onload = () => {
-                tkScreen.src = img.src;
-                tkPainting = false;
-                if (tkPendingFrame) {
-                    const next = tkPendingFrame;
-                    tkPendingFrame = null;
-                    paintFrame(next);
+        // 完整帧能覆盖所有旧画面，局部补丁则必须按序绘制。
+        const tkContext = tkScreen.getContext('2d', { alpha: false });
+        let tkFrameReady = false;
+        let tkDecodeQueue = [];
+        function resetPainting() {
+            tkDecodeQueue = [];
+            tkFrameReady = false;
+            tkContext.clearRect(0, 0, tkScreen.width, tkScreen.height);
+        }
+        async function paintFrame(raw, patch, gen) {
+            const queue = tkDecodeQueue;
+            // 正在解码的帧允许画完，保留至多一个等待中的完整帧及其后续补丁。
+            if (!patch && queue.length > 1) queue.splice(1);
+            queue.push({raw, patch});
+            if (queue.length > 1 && queue.length <= 12) return;
+            try {
+                if (queue.length > 12) throw new Error('画面解码积压');
+                while (queue.length) {
+                    const item = queue[0];
+                    const [x, y, b64] = item.patch ? item.raw.split(',', 3) : [0, 0, item.raw];
+                    const img = new Image();
+                    img.src = (item.patch ? 'data:image/png;base64,' : 'data:image/jpeg;base64,') + b64;
+                    await img.decode();
+                    if (gen !== tkSubGen || queue !== tkDecodeQueue) return;
+                    if (item.patch) {
+                        if (!tkFrameReady || !(+x >= 0 && +y >= 0 && +x + img.width <= tkScreen.width
+                            && +y + img.height <= tkScreen.height)) throw new Error('补丁失去基准帧');
+                    } else if (tkScreen.width !== img.width || tkScreen.height !== img.height) {
+                        tkScreen.width = img.width;
+                        tkScreen.height = img.height;
+                        tkScreen.style.setProperty('--frame-ratio', img.width / img.height);
+                    }
+                    tkContext.drawImage(img, +x, +y);
+                    tkFrameReady = true;
+                    hideOverlay();
+                    queue.shift();
                 }
-            };
-            img.onerror = () => {
-                tkPainting = false;
-                if (tkPendingFrame) {
-                    const next = tkPendingFrame;
-                    tkPendingFrame = null;
-                    paintFrame(next);
+            } catch (e) {
+                if (gen !== tkSubGen || queue !== tkDecodeQueue) return;
+                // 解码失败时丢掉整条差分链，重新订阅全帧。
+                cancelInput();
+                tkSubGen++;
+                unsubscribeFrames();
+                if (tkLegacyStream) {
+                    lastSubAttempt = Date.now();
+                    showOverlay('画面解码失败，正在重试…');
+                } else {
+                    tkLegacyStream = true;
+                    subscribeFrames();
                 }
-            };
-            img.src = 'data:image/jpeg;base64,' + b64;
+            }
         }
 
         function unsubscribeFrames() {
+            resetPainting();
             if (tkSubId && bridge.unsubscribeSSE) {
                 try { bridge.unsubscribeSSE(tkSubId); } catch (e) { /* 忽略 */ }
             }
@@ -2467,33 +2517,17 @@ if (!window.AstrBotPluginView && !window.AstrBotPluginPage) {
         }
 
         // ---- 坐标归一化（关键：前端任意缩放都对应到浏览器坐标）----
-        function normPoint(ev) {
-            const img = tkScreen;
-            const rect = img.getBoundingClientRect();
+        function normPoint(ev, clamp = false) {
+            const rect = tkScreen.getBoundingClientRect();
             if (!rect.width || !rect.height) return null;
-            let clientX, clientY;
-            if (ev.touches && ev.touches.length) {
-                clientX = ev.touches[0].clientX; clientY = ev.touches[0].clientY;
-            } else if (ev.changedTouches && ev.changedTouches.length) {
-                clientX = ev.changedTouches[0].clientX; clientY = ev.changedTouches[0].clientY;
-            } else {
-                clientX = ev.clientX; clientY = ev.clientY;
-            }
-            const x = (clientX - rect.left) / rect.width;
-            const y = (clientY - rect.top) / rect.height;
-            if (x < 0 || x > 1 || y < 0 || y > 1) return null;
+            const x = (ev.clientX - rect.left) / rect.width;
+            const y = (ev.clientY - rect.top) / rect.height;
+            if (!clamp && (x < 0 || x > 1 || y < 0 || y > 1)) return null;
             return { x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y)) };
         }
 
         function moveCursor(ev) {
-            let clientX, clientY;
-            if (ev.touches && ev.touches.length) {
-                clientX = ev.touches[0].clientX; clientY = ev.touches[0].clientY;
-            } else if (ev.changedTouches && ev.changedTouches.length) {
-                clientX = ev.changedTouches[0].clientX; clientY = ev.changedTouches[0].clientY;
-            } else {
-                clientX = ev.clientX; clientY = ev.clientY;
-            }
+            const {clientX, clientY} = ev;
             if (typeof clientX !== 'number' || typeof clientY !== 'number') return;
             const stageRect = tkStage.getBoundingClientRect();
             tkCursor.style.left = (clientX - stageRect.left) + 'px';
@@ -2502,26 +2536,28 @@ if (!window.AstrBotPluginView && !window.AstrBotPluginPage) {
         }
 
         // ---- 发送操作到后端 ----
-        // 只有「鼠标移动」允许丢帧（位置类事件，最新值即最优）；
-        // 按键、点击、滚轮等必须排队串行发送，否则快速打字会丢字。
+        // 只合并相邻位置更新，保留按下、抬起和取消的顺序。
         let tkSendBusy = false;
         const tkSendQueue = [];
         const TK_QUEUE_MAX = 60;   // 防止极端情况无限堆积
 
-        function isDroppable(action, data) {
-            return action === 'mouse' && (data || {}).kind === 'move';
-        }
-
         async function sendAction(action, data) {
             if (!tkActiveFlag || tkPreviewMode) return;   // 双保险：预览只读不可写
-
-            if (isDroppable(action, data) && tkSendBusy) {
-                return;            // 移动类事件：忙时直接丢弃，避免队列堆积导致画面滞后
+            const last = tkSendQueue[tkSendQueue.length - 1];
+            if (action === 'wheel' && last?.action === 'wheel') {
+                last.data = {...data, dx: last.data.dx + data.dx, dy: last.data.dy + data.dy};
+                return;
             }
-            tkSendQueue.push({ action, data });
-            if (tkSendQueue.length > TK_QUEUE_MAX) {
-                tkSendQueue.splice(0, tkSendQueue.length - TK_QUEUE_MAX);
+            if (data.kind === 'move' && last?.action === action && last.data.kind === 'move'
+                && last.data.gesture === data.gesture) {
+                last.data = data;
+                return;
             }
+            if (tkSendQueue.length >= TK_QUEUE_MAX && !['end', 'cancel', 'up'].includes(data.kind)) {
+                showTkStatus('网络繁忙，请稍后再操作', 'error');
+                return;
+            }
+            tkSendQueue.push({ action, data, session_id: tkSessionId });
             if (tkSendBusy) return;   // 已有发送循环在跑，由它继续消费
 
             tkSendBusy = true;
@@ -2529,13 +2565,17 @@ if (!window.AstrBotPluginView && !window.AstrBotPluginPage) {
                 while (tkSendQueue.length) {
                     const item = tkSendQueue.shift();
                     try {
-                        const res = await bridge.apiPost('takeover_action',
-                                                         { action: item.action, data: item.data });
+                        const res = await bridge.apiPost('takeover_action', item);
+                        if (item.session_id !== tkSessionId) continue;
                         if (res && res.success === false && res.error) {
-                            if (/已结束/.test(res.error)) { exitTakeover(); break; }
+                            if (/已结束/.test(res.error)) { exitTakeover(); tkSendQueue.length = 0; break; }
+                            if (item.action === 'touch') showTkStatus(res.error, 'error');
                         }
                     } catch (e) {
-                        // 网络抖动忽略，不打断用户操作
+                        if (item.session_id === tkSessionId && item.action === 'touch') {
+                            showTkStatus('触摸传输中断，请重新操作', 'error');
+                            if (item.data.kind !== 'cancel') cancelTouches(item.data.gesture);
+                        }
                     }
                 }
             } finally {
@@ -2543,7 +2583,7 @@ if (!window.AstrBotPluginView && !window.AstrBotPluginPage) {
             }
         }
 
-        // ---- 鼠标 / 触摸：手势识别（点击 / 长按 / 拖动）----
+        // ---- 鼠标点击 / 长按 / 拖动 ----
         const LONG_PRESS_MS = 400;
         const MOVE_TOLERANCE = 8;   // 显示像素
 
@@ -2552,19 +2592,15 @@ if (!window.AstrBotPluginView && !window.AstrBotPluginPage) {
         function gestureStart(pt, ev) {
             gesture = {
                 startPt: pt,
-                startedAt: Date.now(),
                 moved: false,
-                longPressed: false,
-                startClient: { x: ev.clientX || (ev.touches && ev.touches[0].clientX) || 0,
-                               y: ev.clientY || (ev.touches && ev.touches[0].clientY) || 0 },
+                pressed: false,
+                startClient: { x: ev.clientX, y: ev.clientY },
                 longPressTimer: null,
             };
-            sendAction('mouse', { kind: 'move', x: pt.x, y: pt.y });
-
             // 长按判定：按住超过阈值且未移动
             gesture.longPressTimer = setTimeout(() => {
                 if (gesture && !gesture.moved) {
-                    gesture.longPressed = true;
+                    gesture.pressed = true;
                     sendAction('mouse', { kind: 'down', x: pt.x, y: pt.y });
                 }
             }, LONG_PRESS_MS);
@@ -2572,11 +2608,15 @@ if (!window.AstrBotPluginView && !window.AstrBotPluginPage) {
 
         function gestureMove(pt, ev) {
             if (!gesture) return;
-            const dx = (ev.clientX || (ev.touches && ev.touches[0].clientX) || 0) - gesture.startClient.x;
-            const dy = (ev.clientY || (ev.touches && ev.touches[0].clientY) || 0) - gesture.startClient.y;
+            const dx = ev.clientX - gesture.startClient.x;
+            const dy = ev.clientY - gesture.startClient.y;
             if (Math.hypot(dx, dy) > MOVE_TOLERANCE) {
                 if (!gesture.moved) {
                     gesture.moved = true;
+                    if (!gesture.pressed) {
+                        gesture.pressed = true;
+                        sendAction('mouse', {kind: 'down', ...gesture.startPt});
+                    }
                     if (gesture.longPressTimer) { clearTimeout(gesture.longPressTimer); gesture.longPressTimer = null; }
                 }
             }
@@ -2589,14 +2629,9 @@ if (!window.AstrBotPluginView && !window.AstrBotPluginPage) {
             if (!gesture) return;
             if (gesture.longPressTimer) { clearTimeout(gesture.longPressTimer); gesture.longPressTimer = null; }
 
-            if (gesture.longPressed) {
-                // 长按：抬起
-                sendAction('mouse', { kind: 'up', x: pt.x, y: pt.y });
-            } else if (gesture.moved) {
-                // 拖动：从起点拖到终点
-                sendAction('mouse', { kind: 'down', x: gesture.startPt.x, y: gesture.startPt.y });
-                sendAction('mouse', { kind: 'up', x: pt.x, y: pt.y });
-            } else {
+            if (gesture.pressed) {
+                sendAction('mouse', { kind: 'up', ...(pt || gesture.startPt) });
+            } else if (pt) {
                 // 单击
                 sendAction('mouse', { kind: 'click', x: pt.x, y: pt.y });
             }
@@ -2605,7 +2640,7 @@ if (!window.AstrBotPluginView && !window.AstrBotPluginPage) {
 
         // 鼠标事件
         tkStage.addEventListener('mousedown', ev => {
-            if (!tkActiveFlag) return;
+            if (!tkActiveFlag || ev.sourceCapabilities?.firesTouchEvents || !tkFrameReady) return;
             const pt = normPoint(ev);
             if (!pt) return;
             ev.preventDefault();
@@ -2621,55 +2656,66 @@ if (!window.AstrBotPluginView && !window.AstrBotPluginPage) {
         });
         window.addEventListener('mouseup', ev => {
             if (!tkActiveFlag || !gesture) return;
-            const pt = normPoint(ev);
-            if (pt) { gestureEnd(pt); return; }
-            // 落点在图像外：手势作废但仍要清理，避免远端按钮卡在按下态
-            if (gesture.longPressTimer) { clearTimeout(gesture.longPressTimer); gesture.longPressTimer = null; }
-            gesture = null;
+            gestureEnd(normPoint(ev, gesture.pressed));
         });
         tkStage.addEventListener('contextmenu', ev => ev.preventDefault());
 
-        // 触摸事件（手机端）
+        // 将手指交给远端 Chromium 识别。稳定触点顺序，双指松开任一指时整组结束。
+        let contacts = null;
+        let touchSerial = 0;
+        function cancelTouches(id = contacts?.id) {
+            if (!id) return;
+            if (contacts?.id === id) contacts = null;
+            sendAction('touch', { kind: 'cancel', gesture: id });
+            tkCursor.classList.remove('on');
+        }
+        function cancelInput() {
+            cancelTouches();
+            gestureEnd(null);
+            tkCursor.classList.remove('on');
+        }
+        window.addEventListener('blur', cancelInput);
+        window.addEventListener('orientationchange', cancelInput);
+
+        function forwardTouches(ev, kind) {
+            const current = Array.from(ev.touches);
+            const fingers = contacts.ids.map(id => current.find(t => t.identifier === id));
+            const points = fingers.map(t => t && normPoint(t, kind === 'move'));
+            if (points.some(p => !p)) { cancelTouches(); return; }
+            moveCursor(fingers[0]);
+            sendAction('touch', {kind, points, gesture: contacts.id});
+        }
         tkStage.addEventListener('touchstart', ev => {
-            if (!tkActiveFlag) return;
-            const pt = normPoint(ev);
-            if (!pt) return;
+            if (!tkActiveFlag || !tkFrameReady) return;
             ev.preventDefault();
-            moveCursor(ev);
-            gestureStart(pt, { clientX: ev.touches[0].clientX, clientY: ev.touches[0].clientY });
+            if (ev.touches.length > 2) { cancelTouches(); return; }
+            const kind = contacts ? 'add' : 'start';
+            if (!contacts) {
+                if (ev.touches.length !== ev.changedTouches.length ||
+                    !Array.from(ev.changedTouches).every(t => normPoint(t))) return;
+                contacts = {id: `${Date.now()}-${++touchSerial}`, ids: []};
+            }
+            for (const t of ev.changedTouches) contacts.ids.push(t.identifier);
+            forwardTouches(ev, kind);
         }, { passive: false });
         tkStage.addEventListener('touchmove', ev => {
-            if (!tkActiveFlag) return;
-            const pt = normPoint(ev);
-            if (!pt) return;
+            if (!contacts) return;
             ev.preventDefault();
-            moveCursor(ev);
-            if (gesture) gestureMove(pt, { clientX: ev.touches[0].clientX, clientY: ev.touches[0].clientY });
+            forwardTouches(ev, 'move');
         }, { passive: false });
         tkStage.addEventListener('touchend', ev => {
-            if (!tkActiveFlag || !gesture) return;
-            const pt = normPoint(ev);
-            if (pt) gestureEnd(pt);
-            else {
-                // 落点在图像外：同样清理手势，避免悬挂
-                if (gesture.longPressTimer) { clearTimeout(gesture.longPressTimer); gesture.longPressTimer = null; }
-                gesture = null;
-            }
+            if (!contacts) return;
+            ev.preventDefault();
+            const outside = Array.from(ev.changedTouches).some(t => !normPoint(t));
+            sendAction('touch', {kind: outside ? 'cancel' : 'end', gesture: contacts.id});
+            contacts = null;
             tkCursor.classList.remove('on');
         }, { passive: false });
-        // 触摸被系统取消（来电、通知栏下拉、误判为滚动等）：
-        // 只清理手势状态，不补发点击，避免凭空多出一次操作。
-        tkStage.addEventListener('touchcancel', () => {
-            if (gesture && gesture.longPressTimer) {
-                clearTimeout(gesture.longPressTimer);
-            }
-            gesture = null;
-            tkCursor.classList.remove('on');
-        });
+        tkStage.addEventListener('touchcancel', () => cancelTouches());
 
         // 滚轮
         tkStage.addEventListener('wheel', ev => {
-            if (!tkActiveFlag) return;
+            if (!tkActiveFlag || !tkFrameReady) return;
             ev.preventDefault();
             const pt = normPoint(ev) || { x: 0.5, y: 0.5 };
             sendAction('wheel', { x: pt.x, y: pt.y, dx: ev.deltaX, dy: ev.deltaY });
@@ -2745,7 +2791,7 @@ if (!window.AstrBotPluginView && !window.AstrBotPluginPage) {
 
         // 手机端物理键盘一般不存在；若外接键盘则同样直通
         tkKeyInput.addEventListener('keydown', ev => {
-            if (ev.key === 'Enter') {
+            if (ev.key === 'Enter' && !ev.isComposing && ev.keyCode !== 229) {
                 ev.preventDefault();
                 const v = tkKeyInput.value;
                 if (v) { sendKey(v, null); tkKeyInput.value = ''; }
@@ -2778,10 +2824,12 @@ if (!window.AstrBotPluginView && !window.AstrBotPluginPage) {
         (function initKbdHint() {
             const hint = document.getElementById('tkKbdHint');
             if (!hint) return;
-            const isMobile = window.matchMedia('(max-width: 900px)').matches;
-            hint.textContent = isMobile
+            const mobile = window.matchMedia('(max-width: 900px), (pointer: coarse)');
+            const update = () => hint.textContent = mobile.matches
                 ? '点上方输入框打字，或用下方按键'
                 : '直接敲键盘即可（特殊键见下方按钮）';
+            update();
+            mobile.addEventListener('change', update);
         })();
 
         // ---- 结束 / 全屏 / 刷新 ----
@@ -2810,8 +2858,7 @@ if (!window.AstrBotPluginView && !window.AstrBotPluginPage) {
                     await req.call(tkStage); // Promise 拒绝必须捕获，否则静默失败
                     return;
                 } catch (e) {
-                    showTkStatus('浏览器拒绝了全屏：' + (e && e.message ? e.message : e), 'error');
-                    return;
+                    // 插件 iframe 未获得原生全屏权限时也使用下方 CSS 全屏。
                 }
             }
             // 兜底：CSS 伪全屏（iPhone Safari 不支持任意元素原生全屏）

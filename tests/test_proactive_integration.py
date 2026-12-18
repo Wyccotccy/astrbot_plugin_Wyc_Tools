@@ -9,7 +9,15 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock, patch
 
-from core.proactive import DEFAULTS, MASK, PLUGIN_NAME, ProactiveModule, TOOLS
+with patch.dict(sys.modules, {
+    'astrbot.api': NS(logger=Mock()),
+    'astrbot.api.event': NS(AstrMessageEvent=object, MessageChain=None),
+    'astrbot.api.provider': NS(LLMResponse=object, ProviderRequest=object),
+    'astrbot.api.star': NS(Context=object),
+    'astrbot.core.agent.message': NS(TextPart=None),
+}):
+    from core import proactive
+    from core.proactive import DEFAULTS, MASK, PLUGIN_NAME, ProactiveModule, TOOLS
 
 
 
@@ -162,9 +170,11 @@ class Integration(unittest.IsolatedAsyncioTestCase):
 
     async def test_unreadable_install_state_fails_closed(self):
         await self.enable()
-        with patch.object(self.mod.install, '_on_disk', side_effect=PermissionError), self.assertLogs('core.proactive'):
+        with (patch.object(self.mod.install, '_on_disk', side_effect=PermissionError),
+              patch.object(proactive, 'logger') as reporter):
             self.assertFalse((await self.mod.save({'enabled':True}))['success'])
             self.assertIsNone(self.mod.service)
+            reporter.exception.assert_called()
 
     async def test_validation_and_key_mask(self):
         for bad in ({'enabled': 'false'}, {'admin': True}, {'default_daily_max': 2},

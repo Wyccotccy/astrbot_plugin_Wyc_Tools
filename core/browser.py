@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from .image_utils import get_format_from_config, get_output_ext, _FORMAT_MAP as IMG_FORMAT_MAP
+from .image_utils import get_format_from_config, _FORMAT_MAP as IMG_FORMAT_MAP
 from astrbot.api import logger
 
 if TYPE_CHECKING:
@@ -197,10 +197,12 @@ class BrowserCore:
         self._cast_subs: set = set()      # 帧回调集合，签名 (jpeg_bytes, (w,h)|None)
         self._cast_client = None          # 当前页的 CDP 会话
         self._cast_page = None            # 当前投屏的页
+        self._cast_latest = None          # 供静止画面中新加入的订阅者立即取首帧
         self._cast_quality: int | None = None   # start_screencast 透传的质量覆盖
         self._cast_max_width: int | None = None # start_screencast 透传的宽度覆盖
         self._cast_lock = asyncio.Lock()  # 订阅/停止状态转换互斥（_cast_loop 内不得取，防死锁）
         self._touch_client = None
+        self._touch_page = None
         self._bg_tasks: set = set()       # 后台任务强引用，防 fire-and-forget 被 GC
 
     # ======================================================
@@ -1174,77 +1176,55 @@ class BrowserCore:
         page = await self._ensure_page()
         await page.keyboard.press(str(key))
 
-    async def touch_raw(self, kind: str, x: int, y: int) -> None:
-        """
-        移动端真触摸事件（CDP Input.dispatchTouchEvent）。
-
-        kind: start / move / end
-
-        注意：CDP 要求同一触摸序列（start→move→end）必须复用**同一个 CDP session**，
-        否则 touchEnd 会报 "Must send a TouchStart first to start a new touch"。
-        因此这里为触摸序列维持一个持久 session，序列结束后才释放。
-        """
-        # CDP 触摸注入仅 Chromium 支持（embedded firefox/webkit 直接短路返回）
+    async def touch_raw(self, kind: str, x: int = 0, y: int = 0,
+                        points: list[dict] | None = None) -> None:
+        """同一手势的所有触点共用一个 CDP 会话。切换标签页时取消旧手势。"""
         if self.browser_type != "chromium":
-            return {"success": False, "error": "触摸注入仅支持 Chromium 内核浏览器"}
-        page = await self._ensure_page()
-        type_map = {
-            "start": "touchStart",
-            "move": "touchMove",
-            "end": "touchEnd",
-        }
-        cdp_type = type_map.get(kind)
-        if not cdp_type:
+            raise RuntimeError("原生触摸需要 Chromium 内核")
+        if kind == "cancel":
+            await self.release_touch()
             return
-
-        # 复用或新建触摸 session
-        client = getattr(self, "_touch_client", None)
-        if client is None or kind == "start":
-            if client is not None:
-                try:
-                    await client.detach()
-                except Exception:
-                    pass
-            client = await page.context.new_cdp_session(page)
-            self._touch_client = client
-
+        types = {"start": "touchStart", "add": "touchStart", "move": "touchMove", "end": "touchEnd"}
+        if kind not in types:
+            raise ValueError("未知触摸事件")
+        if kind == "start":
+            await self.release_touch()
+            page = await self._ensure_page()
+            self._touch_client = await asyncio.wait_for(page.context.new_cdp_session(page), 5)
+            self._touch_page = page
+        client = self._touch_client
+        if client is None:
+            raise RuntimeError("触摸手势已失效")
         try:
-            # renderer 挂起时 send 可能永久卡死，统一 5s 超时（超时按本次注入失败处理）
-            if kind == "end":
-                await asyncio.wait_for(
-                    client.send("Input.dispatchTouchEvent",
-                                {"type": cdp_type, "touchPoints": []}), 5)
-            else:
-                await asyncio.wait_for(client.send("Input.dispatchTouchEvent", {
-                    "type": cdp_type,
-                    "touchPoints": [{"x": x, "y": y}],
-                }), 5)
-        finally:
-            # 序列结束后释放 session
-            if kind == "end":
-                try:
-                    await client.detach()
-                except Exception:
-                    pass
-                self._touch_client = None
+            if self.page is not self._touch_page or self.page.is_closed():
+                raise RuntimeError("标签页已切换，请重新触摸")
+            await asyncio.wait_for(client.send("Input.dispatchTouchEvent", {
+                "type": types[kind],
+                "touchPoints": [] if kind == "end" else (points or [{"x": x, "y": y}]),
+            }), 5)
+        except (Exception, asyncio.CancelledError):
+            await self.release_touch()
+            raise
+        if kind == "end":
+            await self.release_touch(cancel=False)
 
-    async def release_touch(self) -> None:
-        """兜底释放可能残留的触摸 session（例如用户中途松手回到前台）。"""
-        client = getattr(self, "_touch_client", None)
+    async def release_touch(self, *, cancel: bool = True) -> None:
+        """中断时发 touchCancel，防止 touchEnd 把意外中断变成点击。"""
+        client = self._touch_client
         if client is None:
             return
+        self._touch_client = self._touch_page = None
+        if cancel:
+            try:
+                await asyncio.wait_for(client.send("Input.dispatchTouchEvent", {
+                    "type": "touchCancel", "touchPoints": [],
+                }), 2)
+            except Exception:
+                pass
         try:
-            # 带 5s 超时，防止 renderer 挂起把 terminate 拖死
-            await asyncio.wait_for(
-                client.send("Input.dispatchTouchEvent",
-                            {"type": "touchEnd", "touchPoints": []}), 5)
+            await asyncio.wait_for(client.detach(), 2)
         except Exception:
             pass
-        try:
-            await client.detach()
-        except Exception:
-            pass
-        self._touch_client = None
 
     # ======================================================
     # 实时投屏（多订阅者 · 跟随当前标签页）
@@ -1266,15 +1246,17 @@ class BrowserCore:
                 size = (int(meta.get("deviceWidth") or 0),
                         int(meta.get("deviceHeight") or 0))
                 size = size if size[0] else None
+                self._cast_latest = (raw, size)
                 for cb in list(self._cast_subs):
                     try:
                         cb(raw, size)
                     except Exception as e:
                         logger.debug(f"[Browser] 投屏订阅者处理失败: {e}")
-                # 必须回 ACK，否则浏览器不再推新帧（后台任务带超时，单次失败放弃）
-                self._spawn(self._ack_cast_frame(client, params.get("sessionId")))
             except Exception as e:
                 logger.debug(f"[Browser] 投屏帧处理失败: {e}")
+            finally:
+                # 空帧和坏帧也必须回 ACK，否则 Chromium 可能停止推帧。
+                self._spawn(self._ack_cast_frame(client, params.get("sessionId")))
         return _on_frame
 
     async def _ack_cast_frame(self, client, session_id) -> None:
@@ -1309,6 +1291,7 @@ class BrowserCore:
             client = await page.context.new_cdp_session(page)
             # 先登记会话再 startScreencast：帧回调按 client 身份过滤旧会话残帧，
             # 若登记晚于推帧，首帧会被丢弃且无 ACK，投屏会永久停帧
+            self._cast_latest = None
             self._cast_client = client
             self._cast_page = page
             client.on("Page.screencastFrame", self._make_cast_handler(client))
@@ -1399,6 +1382,11 @@ class BrowserCore:
                 return None
             if on_frame is not None:
                 self._cast_subs.add(on_frame)
+                if self._cast_latest and self._cast_page is self.page and self.page is not None:
+                    try:
+                        on_frame(*self._cast_latest)
+                    except Exception as exc:
+                        logger.debug(f"[Browser] 投屏首帧回放失败: {exc}")
             if quality is not None:
                 self._cast_quality = quality
             if max_width is not None:
@@ -1437,6 +1425,7 @@ class BrowserCore:
             client = self._cast_client
             self._cast_client = None
             self._cast_page = None
+            self._cast_latest = None
             self._cast_subs.clear()
         if task is not None:
             task.cancel()
