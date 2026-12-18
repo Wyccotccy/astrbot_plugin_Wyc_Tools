@@ -1,0 +1,147 @@
+{
+  "enabled": {
+    "type": "bool",
+    "description": "启用主动陪伴",
+    "default": false
+  },
+  "default_daily_max": {
+    "description": "暂无子 AI 判断时的每日问候上限",
+    "type": "int",
+    "default": 1,
+    "options": [
+      1,
+      3
+    ],
+    "hint": "子 AI 根据互动判断每天 1 或 3 次。无有效判断时保留已有频率，新用户使用此上限。"
+  },
+  "auto_enroll": {
+    "description": "私聊过的用户自动启用主动陪伴",
+    "type": "bool",
+    "default": true
+  },
+  "provider_id": {
+    "description": "子AI 专用模型 ID（留空 = 用当前会话的聊天模型）",
+    "type": "string",
+    "default": "",
+    "hint": "在 WebUI「模型服务商」里查看模型 ID，填这里则总结和主动消息都走这个模型，与主聊天模型无关"
+  },
+  "slot_morning": {
+    "description": "早上时段（HH:MM-HH:MM）",
+    "type": "string",
+    "default": "8:30-10:30"
+  },
+  "slot_noon": {
+    "description": "中午时段（HH:MM-HH:MM）",
+    "type": "string",
+    "default": "12:00-14:00"
+  },
+  "slot_evening": {
+    "description": "晚上时段（HH:MM-HH:MM）",
+    "type": "string",
+    "default": "19:30-22:00"
+  },
+  "idle_summarize_minutes": {
+    "description": "聊天停止多少分钟后总结会话",
+    "type": "int",
+    "default": 30
+  },
+  "min_summarize_messages": {
+    "description": "距上次总结至少累计多少条消息才总结（不足则继续等）",
+    "type": "int",
+    "default": 10
+  },
+  "summarize_cooldown_minutes": {
+    "description": "总结冷却期（分钟）：同一用户两次总结的最小间隔",
+    "type": "int",
+    "default": 120
+  },
+  "ctx_max_age_hours": {
+    "description": "上下文时间窗口（小时）：只把最近 N 小时内的聊天作为上下文，防止几天前的旧话题污染总结",
+    "type": "int",
+    "default": 48
+  },
+  "active_chat_window_minutes": {
+    "description": "聊天活跃判定：最近 N 分钟内有互动就不触发主动消息（该次取消）",
+    "type": "int",
+    "default": 10
+  },
+  "heartflow_window_minutes": {
+    "description": "心流随机触发窗口宽度（分钟，最少 10 分钟，窗口内随机时刻触发）",
+    "type": "int",
+    "default": 30
+  },
+  "same_msg_hours": {
+    "description": "相同主动消息的禁止间隔（小时）：同一用户 N 小时内不能设置两条相同的主动消息",
+    "type": "int",
+    "default": 2
+  },
+  "max_summaries": {
+    "description": "最多保留多少条会话总结（判断时全部携带，超长截断）",
+    "type": "int",
+    "default": 50
+  },
+  "extract_buffer_limit": {
+    "description": "单次总结最多携带多少条聊天记录",
+    "type": "int",
+    "default": 60
+  },
+  "topic_ttl_days": {
+    "description": "关心话题过期天数（子模型也会自行判断结束）",
+    "type": "int",
+    "default": 4
+  },
+  "search_api_key": {
+    "description": "DeepSeek 联网搜索 API Key",
+    "type": "string",
+    "secret": true,
+    "default": "",
+    "hint": "在 WebUI 插件配置里填写，插件文件中不存储密钥；只有 AI 建计划时明确设置搜索词才会联网"
+  },
+  "search_api_url": {
+    "description": "搜索 API 地址",
+    "type": "string",
+    "default": "https://api.deepseek.com/v1/tools/search"
+  },
+  "search_count": {
+    "description": "搜索返回条数",
+    "type": "int",
+    "default": 5
+  },
+  "max_message_length": {
+    "description": "主动消息最大字数",
+    "type": "int",
+    "default": 120
+  },
+  "gate_enabled": {
+    "description": "重要度闸门：发送前由独立子AI给消息打 50~100 分（=发送概率%），随机决定发不发；被拦下的转为「搞忘了」提示",
+    "type": "bool",
+    "default": true
+  },
+  "heartflow_injection_enabled": {
+    "description": "把待办心流计划以内心独白注入主AI（对用户保密）",
+    "type": "bool",
+    "default": true
+  },
+  "persona_hint": {
+    "description": "人设提示（可选兜底）",
+    "type": "text",
+    "default": "",
+    "hint": "读不到会话人格时给主动消息生成模型的补充人设；留空则不添加"
+  },
+  "persona_prompt_override": {
+    "description": "人格提示词覆盖（优先级最高）",
+    "type": "text",
+    "default": "",
+    "hint": "填写后触发时优先使用此人格提示词，不再读取会话人格"
+  },
+  "jealous_after_days": {
+    "description": "连续多少天无回复后，用户回归时主 AI 吃醋",
+    "type": "int",
+    "default": 2
+  },
+  "heartflow_tools_enabled": {
+    "type": "bool",
+    "description": "允许私聊模型管理主动陪伴计划",
+    "default": true
+  }
+}

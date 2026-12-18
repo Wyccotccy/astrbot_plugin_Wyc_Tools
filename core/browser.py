@@ -346,7 +346,8 @@ class BrowserCore:
                 except Exception as e:
                     logger.debug(f"[Browser] 注册新标签页监听失败: {e}")
 
-                self.all_pages = list(self.context.pages)
+                for existing in self.context.pages:
+                    self._register_page(existing)
                 if self.all_pages:
                     self.current_index = 0
                     self.page = self.all_pages[0]
@@ -429,7 +430,9 @@ class BrowserCore:
                 logger.debug(f"[Browser] 注册新标签页监听失败: {e}")
             await self._restore_cookies()
 
-            await self._ensure_page()
+            # 直接搜索或新建标签页时无需先加载默认网站。
+            if not self.config.get("defer_initial_page"):
+                await self._ensure_page()
 
     async def terminate(self):
         """优雅关闭浏览器及相关资源，幂等执行"""
@@ -437,6 +440,11 @@ class BrowserCore:
             if self._terminated:
                 return
             self._terminated = True
+            pending = list(self._bg_tasks)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
 
             async def safe_close(obj, close_method="close"):
                 if obj is None:
@@ -467,10 +475,7 @@ class BrowserCore:
                 pass
 
             if not self._is_cdp_mode:
-                # embedded 模式下关闭所有 Page/context/browser
-                for page in self.all_pages:
-                    await safe_close(page)
-
+                # context.close 会一并关闭所属页面，避免遍历中被 close 事件修改。
                 await safe_close(self.context)
                 await safe_close(self.browser)
 
@@ -555,8 +560,6 @@ class BrowserCore:
                 "--mute-audio",
                 "--disable-dev-shm-usage",
                 "--disable-background-networking",
-                "--disable-background-timer-throttling",
-                "--disable-renderer-backgrounding",
                 "--disable-extensions",
                 # 隐藏自动化标志（navigator.webdriver）+ 正常语言
                 "--disable-blink-features=AutomationControlled",
@@ -566,6 +569,12 @@ class BrowserCore:
             if hasattr(os, "geteuid") and os.geteuid() == 0:
                 args += ["--no-sandbox", "--disable-setuid-sandbox"]
             opts["args"] = args
+            # 允许 Chromium 对后台标签页的定时器和渲染进程降频。
+            opts["ignore_default_args"] = [
+                "--disable-background-timer-throttling",
+                "--disable-renderer-backgrounding",
+                "--disable-backgrounding-occluded-windows",
+            ]
 
         if engine == "firefox":
             opts["firefox_user_prefs"] = {
@@ -768,10 +777,30 @@ class BrowserCore:
 
     def _register_page(self, page) -> None:
         """统一登记新页：去重 append + 注册关闭监听（防重复登记与死页残留）。"""
-        if page not in self.all_pages:
-            self.all_pages.append(page)
+        if page in self.all_pages or page.is_closed():
+            return
+        self.all_pages.append(page)
         # 用户手动关闭标签页时同步摘除，避免 all_pages 残留死页
         page.on("close", self._on_page_closed)
+
+    async def _trim_tabs(self) -> None:
+        """成功打开后淘汰最旧的后台页。外接浏览器的标签由用户管理。"""
+        if self._is_cdp_mode:
+            return
+        try:
+            limit = max(1, int(self.config.get("max_pages", 3)))
+        except (ValueError, TypeError):
+            limit = 3
+        for old in list(self.all_pages):
+            if len(self.all_pages) <= limit:
+                break
+            if old is self.page:
+                continue
+            try:
+                await old.close()
+                self._on_page_closed(old)
+            except Exception as exc:
+                logger.debug(f"[Browser] 关闭后台页失败: {exc}")
 
     def _on_page_closed(self, page) -> None:
         """close 回调：摘除死页并修正当前索引/当前页（全程兜底不抛错）。"""
@@ -909,22 +938,25 @@ class BrowserCore:
         target = (url or "").strip() or self.config.get("default_url") or "about:blank"
         async with self._op_lock:
             context = self._require_context()
-            while len(self.all_pages) >= self.config.get("max_pages", 10):
-                old = self.all_pages.pop(0)
-                await self._discard_page(old)
             page = await context.new_page()
             await self._setup_render_mode_route(page)
             try:
                 await self._safe_await(
                     lambda: page.goto(target, wait_until="domcontentloaded"),
                 )
+            except asyncio.CancelledError:
+                await page.close()
+                raise
             except Exception:
                 await self._discard_page(page)
                 return "新标签页打开失败"
+            if page.is_closed():
+                return "新标签页已关闭"
             # goto 是长 await，期间 context.on("page") 可能已登记同一页，去重后再入列
             self._register_page(page)
             self.current_index = len(self.all_pages) - 1
             self.page = page
+            await self._trim_tabs()
             await self.save_cookies()
             return f"已新建标签页：{target}"
 
@@ -1363,6 +1395,8 @@ class BrowserCore:
             return None
         # 全程持锁：防止 stop_screencast 在 await task 期间新订阅覆盖状态
         async with self._cast_lock:
+            if self._terminated:
+                return None
             if on_frame is not None:
                 self._cast_subs.add(on_frame)
             if quality is not None:
@@ -1382,7 +1416,7 @@ class BrowserCore:
                 self._cast_subs.discard(on_frame)
             empty = not self._cast_subs
         if empty:
-            await self.stop_screencast()
+            await self.stop_screencast(only_if_empty=True)
 
     async def start_screencast(self, on_frame=None, quality: int = 70,
                                max_width: int = 1280) -> str | None:
@@ -1390,11 +1424,13 @@ class BrowserCore:
         return await self.subscribe_cast(on_frame, quality=quality,
                                          max_width=max_width)
 
-    async def stop_screencast(self) -> None:
+    async def stop_screencast(self, *, only_if_empty=False) -> None:
         """完全停止投屏（断开所有订阅者并销毁 CDP 会话）。"""
         # 状态转换/清订阅/取任务全程持锁，防止停止期间新订阅者覆盖状态；
         # _cast_loop 不取这把锁，锁内取引用、锁外 await task，无死锁风险
         async with self._cast_lock:
+            if only_if_empty and self._cast_subs:
+                return
             self._cast_running = False
             task = self._cast_task
             self._cast_task = None
@@ -1427,11 +1463,15 @@ class BrowserCore:
             # 事件回调在 _op_lock 之外触发，这里显式持锁保护共享状态
             # （经 _spawn 的独立任务进入，本就不持有该锁，无重入风险）
             async with self._op_lock:
-                if page in self.all_pages or page.is_closed():
+                if self._terminated or page.is_closed():
+                    return
+                if page in self.all_pages:
+                    await self._trim_tabs()
                     return
                 self._register_page(page)
                 self.current_index = len(self.all_pages) - 1
                 self.page = page
+                await self._trim_tabs()
                 await self._setup_render_mode_route(page)
                 await self.save_cookies()
                 logger.info("[Browser] 检测到新标签页（弹窗/跳转），已跟随为当前页")
@@ -1461,10 +1501,6 @@ class BrowserCore:
                     await self._ensure_page(i)
                     return None
 
-            while len(self.all_pages) > self.config["max_pages"]:
-                old_page = self.all_pages.pop(0)
-                await self._discard_page(old_page)
-
             page = await self._require_context().new_page()
             await self._setup_render_mode_route(page)
 
@@ -1476,15 +1512,21 @@ class BrowserCore:
                     "(v) => { document.body.style.zoom = v; }",
                     float(self.config["zoom_factor"]),
                 )
+            except asyncio.CancelledError:
+                await page.close()
+                raise
             except Exception:
                 await self._discard_page(page)
                 return "URL 访问失败"
+            if page.is_closed():
+                return "页面已关闭"
 
             # goto 是长 await，期间 context.on("page") 可能已登记同一页，去重后再入列
             self._register_page(page)
             self.current_index = len(self.all_pages) - 1
             self.page = page
 
+            await self._trim_tabs()
             await self.save_cookies()
             return None
 

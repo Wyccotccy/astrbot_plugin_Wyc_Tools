@@ -953,9 +953,9 @@
     }
   },
   "max_pages": {
-    "description": "浏览器最大标签页数量",
+    "description": "内置浏览器最大标签页数量（外接浏览器不自动关闭标签）",
     "type": "int",
-    "default": 10
+    "default": 3
   },
   "timeout": {
     "description": "页面加载超时时间（秒）",
@@ -981,7 +981,7 @@
   "idle_timeout": {
     "description": "浏览器空闲超时（秒），超时自动关闭",
     "type": "int",
-    "default": 300
+    "default": 90
   },
   "monitor_interval": {
     "description": "浏览器资源监控间隔（秒）",

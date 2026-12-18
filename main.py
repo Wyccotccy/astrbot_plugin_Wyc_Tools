@@ -39,7 +39,8 @@ except ImportError:  # 极旧版本框架无此类，退化为 system_prompt 注
 from astrbot.core.message.message_event_result import MessageChain
 from astrbot.core.config.astrbot_config import AstrBotConfig
 from astrbot.core.star.star_tools import StarTools
-from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+from astrbot.core.utils.astrbot_path import get_astrbot_data_path, get_astrbot_plugin_path
+from .core.proactive import ProactiveModule
 from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import AiocqhttpMessageEvent
 from .core.supervisor import BrowserSupervisor
 from .core.favorite import FavoriteManager
@@ -1672,6 +1673,12 @@ class EmailSender:
             return {"success": False, "msg": f"发送失败: {_safe_error_msg(e)}"}
 
 
+class AwakePrivate(filter.CustomFilter):
+    """Respect the configured wake prefix even when proactive chat is disabled."""
+    def filter(self, event, cfg):
+        return bool(event.is_wake and event.is_private_chat())
+
+
 class Main(Star):
     def __init__(self, context: Context, config: AstrBotConfig = None):
         super().__init__(context)
@@ -1683,6 +1690,7 @@ class Main(Star):
             self.data_dir = os.path.join(get_astrbot_data_path(), "plugin_data", PLUGIN_NAME)
         os.makedirs(self.data_dir, exist_ok=True)
 
+        self.proactive = ProactiveModule(context, self.data_dir, get_astrbot_plugin_path(), __name__)
         self.memory_manager = MemoryManager(self.data_dir, self.config.get("max_memories_per_user", 100))
         # 记忆外部 API 服务（v5.10.0）：enable 后在 initialize 中启动
         self._memory_api_server: Optional[MemoryApiServer] = None
@@ -1791,13 +1799,8 @@ class Main(Star):
         # 浏览器接管（v5.4.0）：AI 可把操作权临时交给 WebUI 上的真人用户
         self.takeover_manager = TakeoverManager(self.config)
 
-        # 常驻预览：浏览器运行期间始终订阅投屏帧，WebUI 随时可看画面
-        self._preview_frame: bytes | None = None
+        # 每个 SSE 连接仅在实际观看期间订阅共享投屏。
         self._preview_viewers: dict = {}
-        # 修复：保存核心的强引用（不再是 id()），用 is not 比较判断核心更换，
-        # 避免 GC 复用地址导致 id 相同而误判"未更换"跳过订阅
-        self._preview_last_core = None
-        self._preview_keeper_task = None
         # Py 无限沙箱：单次最长 30 分钟，到期自动关闭（倒计时落盘，重启可恢复）
         self._py_unlimited_until = 0.0
         self._py_unlimited_task = None
@@ -6515,6 +6518,13 @@ class Main(Star):
     # ==================== WebUI API ====================
     def _register_page_routes(self):
         try:
+            self.context.register_web_api(f"/{PLUGIN_NAME}/proactive_status", self.handle_proactive_status, ["GET"], "主动消息状态")
+            self.context.register_web_api(f"/{PLUGIN_NAME}/proactive_save", self.handle_proactive_save, ["POST"], "保存主动消息设置")
+            self.context.register_web_api(f"/{PLUGIN_NAME}/proactive_enroll", self.handle_proactive_enroll, ["POST"], "手动添加主动陪伴好友")
+            self.context.register_web_api(f"/{PLUGIN_NAME}/proactive_friends", self.handle_proactive_friends, ["POST"], "选择主动陪伴好友")
+            self.context.register_web_api(f"/{PLUGIN_NAME}/proactive_migration_preview", self.handle_proactive_preview, ["GET"], "预览主动陪伴数据")
+            self.context.register_web_api(f"/{PLUGIN_NAME}/proactive_migrate", self.handle_proactive_migrate, ["POST"], "备份并导入主动陪伴数据")
+            self.proactive.register_routes(PLUGIN_NAME)
             self.context.register_web_api(f"/{PLUGIN_NAME}/get_config", self.handle_get_config, ["GET"], "获取配置")
             self.context.register_web_api(f"/{PLUGIN_NAME}/save_config", self.handle_save_config, ["POST"], "保存配置")
             self.context.register_web_api(f"/{PLUGIN_NAME}/memories", self.handle_get_memories, ["GET"], "获取记忆")
@@ -6536,8 +6546,6 @@ class Main(Star):
             self.context.register_web_api(f"/{PLUGIN_NAME}/takeover_action", self.handle_takeover_action, ["POST"], "接管操作注入")
             self.context.register_web_api(f"/{PLUGIN_NAME}/takeover_end", self.handle_takeover_end, ["POST"], "结束接管")
 
-            # 常驻预览守护：浏览器在跑就把预览挂到投屏上（WebUI 随时可看）
-            self._start_preview_keeper()
             self.context.register_web_api(f"/{PLUGIN_NAME}/takeover_probe", self.handle_takeover_probe, ["POST"], "接管画面带宽探测")
             self.context.register_web_api(f"/{PLUGIN_NAME}/tabs", self.handle_tabs, ["GET"], "标签页列表")
             self.context.register_web_api(f"/{PLUGIN_NAME}/tab_action", self.handle_tab_action, ["POST"], "标签页操作")
@@ -6566,6 +6574,35 @@ class Main(Star):
             logger.info("[QZoneTools] WebUI API 已注册")
         except Exception as e:
             logger.error(f"[QZoneTools] 注册失败: {e}")
+
+    async def handle_proactive_status(self):
+        return jsonify(await self.proactive.status())
+
+    async def handle_proactive_enroll(self):
+        return jsonify(await self.proactive.enroll(await request.get_json(silent=True)))
+
+    async def handle_proactive_friends(self):
+        return jsonify(await self.proactive.friends(await request.get_json(silent=True)))
+
+    async def handle_proactive_preview(self):
+        return jsonify(await self.proactive.migrate(preview=True))
+
+    async def handle_proactive_migrate(self):
+        return jsonify(await self.proactive.migrate(await request.get_json(silent=True)))
+
+    async def handle_proactive_save(self):
+        data = await request.get_json(silent=True)
+        update = data.get('config') if isinstance(data, dict) else None
+        return jsonify(await self.proactive.save(update))
+
+    @filter.custom_filter(AwakePrivate)
+    async def proactive_private(self, event: AstrMessageEvent):
+        async for result in self.proactive.private(event):
+            yield result
+
+    @filter.on_plugin_loaded()
+    async def proactive_loaded(self, metadata):
+        await self.proactive.plugin_loaded(metadata)
 
     async def handle_get_config(self):
         cfg = dict(self.config)
@@ -7152,9 +7189,10 @@ class Main(Star):
             return
         try:
             sup = self.browser_supervisor
-            sup.max_memory_percent = int(self.config.get("max_memory_percent", 90) or 90)
-            sup.idle_timeout = int(self.config.get("idle_timeout", 300) or 300)
-            sup.monitor_interval = float(self.config.get("monitor_interval", 10) or 10)
+            sup.max_memory_percent = int(self.config.get("max_memory_percent", 90))
+            sup.idle_timeout = max(30, int(self.config.get("idle_timeout", 90)))
+            sup.monitor_interval = max(5.0, float(self.config.get("monitor_interval", 10)))
+            sup.config["max_pages"] = max(1, int(self.config.get("max_pages", 3)))
             sup.browser_memory_limit_mb = int(
                 self.config.get("browser_memory_limit_mb", 0) or 0
             )
@@ -7403,13 +7441,7 @@ class Main(Star):
                     "memory": mem,
                     "running": False,
                 })
-            # 修复：调用前再次快照判空，收窄 TOCTOU 窗口——call() 发现 browser
-            # 为 None 会自动整套重启浏览器，只读查询不得拉起浏览器。
-            # 注：这是窗口收窄而非根治，根治需 supervisor 提供不自动启动的
-            # 只读调用通道（core/ 文件不在本次修复范围）。
-            if getattr(self.browser_supervisor, "browser", None) is None:
-                return jsonify({"success": False, "error": "浏览器未运行"})
-            tabs = await self.browser_supervisor.call("tabs_detail")
+            tabs = await self.browser_supervisor.tabs_if_running()
             mem = None
             try:
                 mem = self.browser_supervisor.memory_snapshot()
@@ -7516,6 +7548,7 @@ class Main(Star):
 
     async def handle_takeover_stream(self):
         """SSE 画面流：接管中推接管帧；无会话时退化为常驻预览（只读画面）。"""
+        import base64
         from starlette.responses import StreamingResponse
 
         mgr = self.takeover_manager
@@ -7540,9 +7573,11 @@ class Main(Star):
 
         viewer = Viewer()
         vid = uuid.uuid4().hex[:10]
-        self._preview_viewers[vid] = viewer
 
         async def preview_gen():
+            def receive(raw, size=None):
+                viewer.offer(raw)
+
             def _sse_frame(frame: bytes) -> bytes:
                 b64 = base64.b64encode(frame).decode("ascii")
                 return f"event: frame\ndata: {b64}\n\n".encode("utf-8")
@@ -7553,12 +7588,12 @@ class Main(Star):
                     + json.dumps(payload, ensure_ascii=False) + "\n\n"
                 ).encode("utf-8")
 
+            self._preview_viewers[vid] = viewer
             try:
+                await core.subscribe_cast(on_frame=receive)
                 yield _sse_state({"preview": True, "ts": time.time()})
-                if self._preview_frame:
-                    yield _sse_frame(self._preview_frame)
                 last_beat = time.time()
-                while not viewer.closed:
+                while not viewer.closed and getattr(self.browser_supervisor, "browser", None) is core:
                     # 接管开始 → 通知前端切到接管流
                     if mgr.session and not mgr.session.finished.is_set():
                         yield _sse_state({"preview": True, "ended": True,
@@ -7576,6 +7611,7 @@ class Main(Star):
                         last_beat = time.time()
             finally:
                 self._preview_viewers.pop(vid, None)
+                await core.unsubscribe_cast(on_frame=receive)
 
         return StreamingResponse(
             preview_gen(),
@@ -7586,42 +7622,6 @@ class Main(Star):
                 "Connection": "keep-alive",
             },
         )
-
-    def _on_preview_frame(self, raw: bytes, size=None) -> None:
-        """常驻预览帧回调：缓存最新帧并推给所有预览订阅者。"""
-        self._preview_frame = raw
-        for v in list(self._preview_viewers.values()):
-            v.offer(raw)
-
-    async def _preview_keeper(self) -> None:
-        """每 2 秒对账：浏览器在跑就把常驻预览挂到投屏上（浏览器重启自动跟）。"""
-        # 修复：异常处理移入循环体内单次捕获——此前 try 包住整个 while，
-        # subscribe_cast 一次瞬时异常即守护永久退出（且仅 debug 日志）
-        while True:
-            try:
-                core = getattr(self.browser_supervisor, "browser", None) \
-                    if self.browser_supervisor else None
-                # 修复：用强引用 is not 比较判断核心更换；id() 在 GC 复用地址后会误判跳过订阅
-                if core is not None and core is not self._preview_last_core:
-                    await core.subscribe_cast(on_frame=self._on_preview_frame)
-                    self._preview_last_core = core
-                    logger.info("[Takeover] 常驻预览已订阅投屏（浏览器运行中）")
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                logger.warning(f"[Takeover] 常驻预览对账失败（下轮重试）: {e}")
-            await asyncio.sleep(2.0)
-
-    def _start_preview_keeper(self) -> None:
-        """在有事件循环的上下文里启动预览守护；没有循环就跳过（等下次调用）。"""
-        if self._preview_keeper_task and not self._preview_keeper_task.done():
-            return
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            logger.warning("[Takeover] 启动常驻预览守护失败：当前无事件循环")
-            return
-        self._preview_keeper_task = loop.create_task(self._preview_keeper())
 
     async def handle_takeover_action(self):
         """接收前端操作并注入浏览器。"""
@@ -7898,6 +7898,7 @@ class Main(Star):
 
 
     async def initialize(self):
+        await self.proactive.start()
         self._register_page_routes()
         # 记忆外部 API（v5.10.0）：启用时启动独立 HTTP 服务（失败不影响插件启动）
         try:
@@ -7911,11 +7912,12 @@ class Main(Star):
         self._create_bg_task(self._delayed_restore(), "delayed_restore")
         self._refresh_task = self._create_bg_task(self._periodic_refresh(), "periodic_refresh")
 
-        # 检查并安装 Playwright
-        self._create_bg_task(self._check_and_install_playwright(), "playwright_setup")
-
         # 初始化高级浏览器管理
         self._init_browser_advanced()
+        if self.browser_supervisor:
+            self.browser_supervisor.setup_task = self._create_bg_task(
+                self._check_and_install_playwright(), "playwright_setup"
+            )
 
         logger.info(f"[Main] 插件已加载")
 
@@ -8003,7 +8005,8 @@ class Main(Star):
                 "default_url": self.config.get("default_url", "https://www.baidu.com"),
                 "proxy": self.config.get("proxy", ""),
                 "viewport_size": self.config.get("viewport_size", {"width": 1280, "height": 720}),
-                "max_pages": self.config.get("max_pages", 10),
+                "max_pages": self.config.get("max_pages", 3),
+                "browser_stealth_enabled": self.config.get("browser_stealth_enabled", True),
                 "timeout": self.config.get("timeout", 30),
                 "screenshot_quality": self.config.get("screenshot_quality", 80),
                 "zoom_factor": self.config.get("zoom_factor", 1.0),
@@ -8011,7 +8014,7 @@ class Main(Star):
                 "browser_render_mode": self.config.get("browser_render_mode", "full"),
                 "supervisor": {
                     "max_memory_percent": self.config.get("max_memory_percent", 90),
-                    "idle_timeout": self.config.get("idle_timeout", 300),
+                    "idle_timeout": self.config.get("idle_timeout", 90),
                     "monitor_interval": self.config.get("monitor_interval", 10),
                     "browser_memory_limit_mb": self.config.get("browser_memory_limit_mb", 0),
                 }
@@ -8063,21 +8066,26 @@ class Main(Star):
                     )
                     return
 
-            # 检查浏览器是否可用（统一走 BrowserDownloader，避免多处并发 launch）
+            if self.config.get("browser_mode") == "local_cdp":
+                return True
+            # 下载器同时设置实际运行时的内核目录。外接模式只需 Python 包。
             from .core.downloader import BrowserDownloader
+            downloader = BrowserDownloader(Path(self.data_dir))
+            if not self.config.get("verify_browser", True):
+                return True
             browser_type = self.config.get("browser_type", "chromium")
             # 传对浏览器目录：插件把内核装在 data_dir/browsers，
             # 不传会走 playwright 默认缓存路径，导致重复下载 / 起无关进程
             if await BrowserDownloader.verify_browser(
                     browser_type, browsers_dir=Path(self.data_dir) / "browsers"):
                 logger.info(f"[Playwright] {browser_type} 浏览器已安装且可用")
-                return
+                return True
 
             logger.info(f"[Playwright] {browser_type} 浏览器不可用，开始安装...")
-            downloader = BrowserDownloader(Path(self.data_dir))
             ok, msg = await downloader.download(browser_type)
             if ok:
                 logger.info(f"[Playwright] {msg}")
+                return True
             else:
                 logger.error(f"[Playwright] 浏览器安装失败: {msg}")
         except Exception as e:
@@ -8132,6 +8140,7 @@ class Main(Star):
             logger.error(f"恢复失败: {e}")
 
     async def terminate(self):
+        await self.proactive.close()
         # 0) 关停接管管理器：取消活跃接管会话协程，超时后也不再触发 AI 唤醒
         # （修复：此前 terminate 未调 shutdown()，卸载后活跃会话协程不取消、仍可能唤醒）
         try:
@@ -8149,9 +8158,6 @@ class Main(Star):
         if self._refresh_task and not self._refresh_task.done():
             self._refresh_task.cancel()
 
-        # 取消常驻预览守护
-        if self._preview_keeper_task and not self._preview_keeper_task.done():
-            self._preview_keeper_task.cancel()
         # 无限沙箱倒计时任务一并取消
         if self._py_unlimited_task:
             self._py_unlimited_task.cancel()
@@ -8164,8 +8170,6 @@ class Main(Star):
             except Exception:
                 pass
         self._preview_viewers.clear()
-        # 修复：清空核心强引用，不残留对旧浏览器核心的引用
-        self._preview_last_core = None
 
         # 2) 停止定时命令执行器
         if self.command_executor:
@@ -12248,6 +12252,10 @@ AI语音: get_ai_characters, send_ai_voice
     @filter.on_llm_request()
     async def on_llm_request(self, event: AstrMessageEvent, request: Any, *args, **kwargs) -> None:
         try:
+            await self.proactive.request(event, request)
+        except Exception as exc:
+            logger.warning(f"[主动消息] 请求处理失败: {_safe_error_msg(exc)}")
+        try:
             inject_parts = []
             
             if self.config.get("inject_tool_prompt_enabled", False):
@@ -12354,6 +12362,7 @@ AI语音: get_ai_characters, send_ai_voice
 
     @filter.on_llm_response()
     async def on_llm_response(self, event: AstrMessageEvent, resp: Any) -> None:
+        await self.proactive.reply(event, resp)
         if self.enable_human_typing and event.is_private_chat():
             try:
                 client = await self._get_client(event)
